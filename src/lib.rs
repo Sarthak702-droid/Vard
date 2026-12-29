@@ -8,6 +8,7 @@ pub mod lexer;
 pub mod lockfile;
 pub mod lsp;
 pub mod manifest;
+pub mod module_loader;
 pub mod parser;
 pub mod runtime;
 pub mod scaffold;
