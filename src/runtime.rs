@@ -852,7 +852,10 @@ impl Vm {
             VirExpr::Unary { op, expr } => {
                 let v = self.eval_expr(expr)?;
                 match (op, v) {
-                    (UnaryOp::Neg, Value::Int(n)) => Ok(Value::Int(-n)),
+                    (UnaryOp::Neg, Value::Int(n)) => n
+                        .checked_neg()
+                        .map(Value::Int)
+                        .ok_or_else(|| RuntimeError::err("overflow", "Integer negation overflow")),
                     (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
                     (UnaryOp::Not, other) => Ok(Value::Bool(!other.is_truthy())),
                     _ => Err(RuntimeError::err("type_error", "Invalid unary operand")),
@@ -890,7 +893,14 @@ impl Vm {
                 match (obj, idx) {
                     (Value::List(list), Value::Int(i)) => {
                         let actual = if i < 0 {
-                            (list.len() as i64 + i) as usize
+                            let idx = (list.len() as i128) + (i as i128);
+                            if idx < 0 {
+                                return Err(RuntimeError::err(
+                                    "index_error",
+                                    format!("Index {i} out of bounds (len {})", list.len()),
+                                ));
+                            }
+                            idx as usize
                         } else {
                             i as usize
                         };
@@ -1312,7 +1322,10 @@ impl Vm {
                     .map_err(|e| RuntimeError::err("json_error", format!("Invalid JSON: {e}")))
             }
             ("math", "abs") => match args.first() {
-                Some(Value::Int(n)) => Ok(Value::Int(n.abs())),
+                Some(Value::Int(n)) => n
+                    .checked_abs()
+                    .map(Value::Int)
+                    .ok_or_else(|| RuntimeError::err("overflow", "Integer abs overflow")),
                 Some(Value::Float(f)) => Ok(Value::Float(f.abs())),
                 _ => Err(RuntimeError::err("type_error", "`math.abs` expects a number")),
             },
@@ -1661,7 +1674,10 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
         },
         BinaryOp::Div => match (left, right) {
             (Value::Int(_), Value::Int(0)) => Err(RuntimeError::err("div_by_zero", "Division by zero")),
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a / b)),
+            (Value::Int(a), Value::Int(b)) => a
+                .checked_div(b)
+                .map(Value::Int)
+                .ok_or_else(|| RuntimeError::err("overflow", "Integer division overflow")),
             (a, b) => {
                 let d = to_f64(&b)?;
                 if d == 0.0 {
@@ -1672,7 +1688,10 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
         },
         BinaryOp::Mod => match (left, right) {
             (Value::Int(_), Value::Int(0)) => Err(RuntimeError::err("div_by_zero", "Modulo by zero")),
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a % b)),
+            (Value::Int(a), Value::Int(b)) => a
+                .checked_rem(b)
+                .map(Value::Int)
+                .ok_or_else(|| RuntimeError::err("overflow", "Integer modulo overflow")),
             (a, b) => Ok(Value::Float(to_f64(&a)? % to_f64(&b)?)),
         },
         BinaryOp::Eq | BinaryOp::Is => Ok(Value::Bool(left.equals(&right))),

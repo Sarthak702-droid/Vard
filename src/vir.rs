@@ -441,8 +441,15 @@ impl Lowerer {
                 let inner = self.lower_expr(expr);
                 match (op, &inner) {
                     (UnaryOp::Neg, VirExpr::Int(n)) => {
-                        self.stats.constants_folded += 1;
-                        VirExpr::Int(-n)
+                        if let Some(neg) = n.checked_neg() {
+                            self.stats.constants_folded += 1;
+                            VirExpr::Int(neg)
+                        } else {
+                            VirExpr::Unary {
+                                op: *op,
+                                expr: Box::new(inner),
+                            }
+                        }
                     }
                     (UnaryOp::Neg, VirExpr::Float(f)) => {
                         self.stats.constants_folded += 1;
@@ -522,8 +529,8 @@ fn fold_binary(op: BinaryOp, left: &VirExpr, right: &VirExpr) -> Option<VirExpr>
         (BinaryOp::Add, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Int(a.checked_add(*b)?)),
         (BinaryOp::Sub, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Int(a.checked_sub(*b)?)),
         (BinaryOp::Mul, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Int(a.checked_mul(*b)?)),
-        (BinaryOp::Div, VirExpr::Int(a), VirExpr::Int(b)) if *b != 0 => Some(VirExpr::Int(a / b)),
-        (BinaryOp::Mod, VirExpr::Int(a), VirExpr::Int(b)) if *b != 0 => Some(VirExpr::Int(a % b)),
+        (BinaryOp::Div, VirExpr::Int(a), VirExpr::Int(b)) if *b != 0 => Some(VirExpr::Int(a.checked_div(*b)?)),
+        (BinaryOp::Mod, VirExpr::Int(a), VirExpr::Int(b)) if *b != 0 => Some(VirExpr::Int(a.checked_rem(*b)?)),
         (BinaryOp::Add, VirExpr::Float(a), VirExpr::Float(b)) => Some(VirExpr::Float(a + b)),
         (BinaryOp::Sub, VirExpr::Float(a), VirExpr::Float(b)) => Some(VirExpr::Float(a - b)),
         (BinaryOp::Mul, VirExpr::Float(a), VirExpr::Float(b)) => Some(VirExpr::Float(a * b)),
