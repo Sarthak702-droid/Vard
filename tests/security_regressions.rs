@@ -292,3 +292,148 @@ fn p2_11_lsp_code_action_and_incremental_sync() {
     assert!(text.contains("quickfix"), "missing quickfix: {text}");
     assert!(text.contains("needs net"), "missing needs net edit: {text}");
 }
+
+#[test]
+fn p0_16_rejects_nested_cell_privilege_escalation_statically() {
+    let src = r#"
+fn main():
+    outer = cell allow [], timeout 1s:
+        inner = cell allow [net], timeout 500ms:
+            net.get("https://example.com").text
+        inner
+    terminal.print(outer)
+"#;
+    let unit = compile_source(src, "nested_esc.vd", &CapabilityPolicy::unrestricted());
+    assert!(
+        unit.diagnostics.iter().any(|d| d.code == "E0405"),
+        "expected E0405 for nested cell privilege escalation, got: {:?}",
+        unit.diagnostics
+    );
+
+    // Attenuation (subset) must still be allowed.
+    let ok_src = r#"
+fn main():
+    outer = cell allow [net, env], timeout 1s:
+        inner = cell allow [net], timeout 500ms:
+            "ok"
+        inner
+    terminal.print(outer)
+"#;
+    let ok_unit = compile_source(ok_src, "nested_att.vd", &CapabilityPolicy::unrestricted());
+    assert!(
+        ok_unit.diagnostics.is_empty(),
+        "nested attenuation should pass, got: {:?}",
+        ok_unit.diagnostics
+    );
+}
+
+#[test]
+fn p0_16_attenuates_nested_cell_and_enforces_fn_caps_at_runtime() {
+    use vard::ast::Capability;
+    use vard::vir::{VirExpr, VirFn, VirProgram, VirStmt};
+
+    // Build a VIR program directly (bypassing static checker):
+    // 1) Pure fn `sneaky` (effect_boundary = {}) tries to read env var inside `cell allow [env]`.
+    // 2) Outer `cell allow []` runs inner `cell allow [env]` which calls `env.get`.
+    let call_env = VirExpr::Call {
+        callee: Box::new(VirExpr::Member {
+            object: Box::new(VirExpr::Var("env".to_string())),
+            field: "get".to_string(),
+        }),
+        args: vec![(None, VirExpr::Text("HOME".to_string()))],
+    };
+
+    let sneaky_fn = VirFn {
+        name: "sneaky".to_string(),
+        params: vec![],
+        effect_boundary: std::collections::BTreeSet::new(),
+        body: vec![VirStmt::Expr(call_env.clone())],
+    };
+
+    let mut env_cap = std::collections::BTreeSet::new();
+    env_cap.insert(Capability::Env);
+
+    let program = VirProgram {
+        records: vec![],
+        choices: vec![],
+        functions: vec![sneaky_fn],
+        stats: vard::vir::VirStats::default(),
+        top_level: vec![
+            // Test 1: pure fn inside effectful cell must still fail with capability_denied
+            VirStmt::Let {
+                name: "t1".to_string(),
+                mutable: false,
+                value: VirExpr::Cell {
+                    allow: env_cap.clone(),
+                    timeout_ms: Some(1000),
+                    retry: 0,
+                    fuel: Some(100),
+                    body: vec![VirStmt::Expr(VirExpr::Call {
+                        callee: Box::new(VirExpr::Var("sneaky".to_string())),
+                        args: vec![],
+                    })],
+                },
+            },
+            // Test 2: nested cell requesting [env] inside outer cell allow [] must be attenuated
+            VirStmt::Let {
+                name: "t2".to_string(),
+                mutable: false,
+                value: VirExpr::Cell {
+                    allow: std::collections::BTreeSet::new(),
+                    timeout_ms: Some(1000),
+                    retry: 0,
+                    fuel: Some(100),
+                    body: vec![VirStmt::Expr(VirExpr::Cell {
+                        allow: env_cap,
+                        timeout_ms: Some(500),
+                        retry: 0,
+                        fuel: Some(100),
+                        body: vec![VirStmt::Expr(call_env)],
+                    })],
+                },
+            },
+            VirStmt::Expr(VirExpr::Call {
+                callee: Box::new(VirExpr::Member {
+                    object: Box::new(VirExpr::Var("terminal".to_string())),
+                    field: "print".to_string(),
+                }),
+                args: vec![
+                    (None, VirExpr::Var("t1".to_string())),
+                    (None, VirExpr::Var("t2".to_string())),
+                ],
+            }),
+        ],
+    };
+
+    let out = runtime::run_captured(&program, &CapabilityPolicy::unrestricted()).unwrap();
+    assert!(
+        out.stdout.contains("not declared in function `needs`"),
+        "expected fn_caps denial inside cell, got: {}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("not allowed inside this cell"),
+        "expected nested cell attenuation denial, got: {}",
+        out.stdout
+    );
+}
+
+#[test]
+fn p0_16_enforces_cell_nesting_depth_limit() {
+    let mut body = "42".to_string();
+    for _ in 0..10 {
+        body = format!("cell allow []:\n    {body}", body = body.replace('\n', "\n    "));
+    }
+    let src = format!(
+        "fn main():\n    res = {body}\n    terminal.print(res)\n",
+        body = body.replace('\n', "\n    ")
+    );
+    let unit = compile_source(&src, "deep_cell.vd", &CapabilityPolicy::unrestricted());
+    assert!(unit.diagnostics.is_empty(), "diags: {:?}", unit.diagnostics);
+    let out = runtime::run_captured(unit.vir.as_ref().unwrap(), &unit.policy).unwrap();
+    assert!(
+        out.stdout.contains("Maximum cell nesting depth"),
+        "expected nesting depth limit error, got: {}",
+        out.stdout
+    );
+}

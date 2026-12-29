@@ -1060,6 +1060,10 @@ impl Checker {
                 body,
                 ..
             } => {
+                let enclosing_cell_caps = self.cap_stack.iter().rev().find_map(|ctx| match ctx {
+                    CapContext::Cell { caps } => Some(caps),
+                    _ => None,
+                });
                 for c in allow {
                     if !self.policy.permits(c.cap) {
                         self.diagnostics.push(Diagnostic::error(
@@ -1076,6 +1080,23 @@ impl Checker {
                                 c.cap.as_str()
                             ),
                         ));
+                    } else if let Some(parent_caps) = enclosing_cell_caps {
+                        if !parent_caps.contains(&c.cap) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0405",
+                                "Nested cell exceeds enclosing cell capabilities",
+                                &self.file,
+                                c.span,
+                                format!(
+                                    "Nested cell requests '{}', which is not allowed by the enclosing cell.",
+                                    c.cap.as_str()
+                                ),
+                                format!(
+                                    "Remove '{}' from the inner cell or add it to the enclosing `cell allow [...]`.",
+                                    c.cap.as_str()
+                                ),
+                            ));
+                        }
                     }
                 }
                 let caps: BTreeSet<Capability> = allow.iter().map(|c| c.cap).collect();

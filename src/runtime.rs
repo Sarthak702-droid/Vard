@@ -4,12 +4,44 @@ use crate::vir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 const MAX_CALL_DEPTH: usize = 128;
+const MAX_CELL_DEPTH: usize = 8;
+const MAX_ACTIVE_CELL_THREADS: usize = 32;
 const MAX_REDIRECTS: usize = 5;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_CELL_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+static ACTIVE_CELL_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+struct CellThreadGuard;
+
+impl CellThreadGuard {
+    fn try_acquire() -> Option<Self> {
+        let mut current = ACTIVE_CELL_THREADS.load(Ordering::Relaxed);
+        loop {
+            if current >= MAX_ACTIVE_CELL_THREADS {
+                return None;
+            }
+            match ACTIVE_CELL_THREADS.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => current = next,
+            }
+        }
+    }
+}
+
+impl Drop for CellThreadGuard {
+    fn drop(&mut self) {
+        ACTIVE_CELL_THREADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -368,6 +400,7 @@ struct Vm {
     fuel_remaining: Option<u64>,
     deadline: Option<Instant>,
     call_depth: usize,
+    cell_depth: usize,
     memory_bytes: usize,
     memory_limit: Option<usize>,
 }
@@ -411,6 +444,7 @@ impl Vm {
             fuel_remaining,
             deadline,
             call_depth: 0,
+            cell_depth: 0,
             memory_bytes: 0,
             memory_limit: if is_cell { Some(DEFAULT_CELL_MEMORY_LIMIT) } else { None },
         }
@@ -460,7 +494,8 @@ impl Vm {
                     format!("Capability '{}' not allowed inside this cell", cap.as_str()),
                 ));
             }
-        } else if let Some(fc) = self.fn_caps.last() {
+        }
+        if let Some(fc) = self.fn_caps.last() {
             if !fc.contains(&cap) {
                 return Err(RuntimeError::err(
                     "capability_denied",
@@ -1345,18 +1380,39 @@ impl Vm {
         fuel: Option<u64>,
         body: &[VirStmt],
     ) -> Value {
+        if self.cell_depth >= MAX_CELL_DEPTH {
+            return Value::Broken {
+                kind: "resource_error".to_string(),
+                message: format!("Maximum cell nesting depth ({MAX_CELL_DEPTH}) exceeded"),
+                attempts: 1,
+            };
+        }
+        let effective_allow: BTreeSet<Capability> = match &self.cell_caps {
+            Some(enclosing) => allow.intersection(enclosing).copied().collect(),
+            None => allow.clone(),
+        };
+        let next_cell_depth = self.cell_depth + 1;
         let max_attempts = retry.saturating_add(1);
         let env_snapshot = self.snapshot_env();
         let mut last_kind = "cell_error".to_string();
         let mut last_msg = "Unknown cell failure".to_string();
 
         for attempt in 1..=max_attempts {
+            let Some(thread_guard) = CellThreadGuard::try_acquire() else {
+                return Value::Broken {
+                    kind: "resource_error".to_string(),
+                    message: format!(
+                        "Maximum concurrent cell threads ({MAX_ACTIVE_CELL_THREADS}) exceeded"
+                    ),
+                    attempts: attempt,
+                };
+            };
             let cancel = Arc::new(AtomicBool::new(false));
             let cancel_worker = cancel.clone();
             let program = self.program.clone();
             let policy = self.policy.clone();
             let sink = self.sink.clone();
-            let allow_clone = allow.clone();
+            let allow_clone = effective_allow.clone();
             let body_clone = body.to_vec();
             let env_clone = env_snapshot.clone();
             let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
@@ -1367,6 +1423,7 @@ impl Vm {
             let spawned = std::thread::Builder::new()
                 .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
+                let _thread_guard = thread_guard;
                 IN_VARD_CELL.with(|f| f.set(true));
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     let mut worker = Vm::new(
@@ -1378,6 +1435,7 @@ impl Vm {
                         fuel,
                         deadline,
                     );
+                    worker.cell_depth = next_cell_depth;
                     worker.scopes = vec![env_clone];
                     worker.exec_block(&body_clone)
                 }));
