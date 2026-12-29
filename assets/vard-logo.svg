@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Vard Logo">
+  <title>Vard — Zero-Trust Capability Language</title>
+  <!-- Deep Obsidian Charcoal background -->
+  <rect width="512" height="512" rx="32" fill="#0E1014"/>
+
+  <!-- Emblem: interlocking geometric V around a central hexagonal core -->
+  <g transform="translate(256, 210)">
+    <!-- Outer left wing (Cool Silver Gray & Titanium highlight) -->
+    <polygon points="-138,-108 -18,-108 -42,-70 -96,-70 -16,74 0,104 -18,134" fill="#F4F5F7"/>
+    <polygon points="-96,-70 -42,-70 -20,-34 -50,-16" fill="#9AA3B0"/>
+    <polygon points="-50,-16 -20,-34 -8,6 -38,24" fill="#9AA3B0"/>
+
+    <!-- Outer right wing (Crisp Off-White Titanium & Cool Silver Gray) -->
+    <polygon points="138,-108 18,-108 42,-70 96,-70 16,74 0,104 18,134" fill="#F4F5F7"/>
+    <polygon points="96,-70 42,-70 20,-34 50,-16" fill="#9AA3B0"/>
+
+    <!-- Bottom apex join -->
+    <polygon points="-18,134 0,104 18,134 0,160" fill="#9AA3B0"/>
+
+    <!-- Left inner shield facets (Cool Silver Gray) -->
+    <polygon points="-48,-46 -6,-70 -6,-44 -28,-31 -28,12 -6,25 -6,50 -48,26" fill="#9AA3B0"/>
+
+    <!-- Right inner Vermilion Capability Gate facet (#FF5A1F) -->
+    <polygon points="6,-70 48,-46 48,26 6,50 6,25 28,12 28,-31 6,-44" fill="#FF5A1F"/>
+
+    <!-- Inner negative-space hexagonal core (implicit via #0E1014 ground) -->
+    <polygon points="0,-40 24,-26 24,8 0,22 -24,8 -24,-26" fill="#0E1014"/>
+  </g>
+
+  <!-- Wordmark -->
+  <text
+    x="256"
+    y="444"
+    text-anchor="middle"
+    fill="#F4F5F7"
+    font-family="'Inter', 'Montserrat', 'DM Sans', 'Segoe UI', system-ui, sans-serif"
+    font-size="68"
+    font-weight="600"
+    letter-spacing="18"
+  >VARD</text>
+</svg>

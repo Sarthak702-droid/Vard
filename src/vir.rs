@@ -1,0 +1,508 @@
+use crate::ast::*;
+use serde::Serialize;
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VirProgram {
+    pub records: Vec<VirRecord>,
+    pub choices: Vec<VirChoice>,
+    pub functions: Vec<VirFn>,
+    pub top_level: Vec<VirStmt>,
+    pub stats: VirStats,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct VirStats {
+    pub constants_folded: usize,
+    pub dead_stmts_pruned: usize,
+    pub cell_boundaries: usize,
+    pub effectful_functions: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VirRecord {
+    pub name: String,
+    pub fields: Vec<String>,
+    pub optional_fields: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VirChoice {
+    pub name: String,
+    pub variants: Vec<VirVariant>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VirVariant {
+    pub name: String,
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VirFn {
+    pub name: String,
+    pub params: Vec<VirParam>,
+    pub effect_boundary: BTreeSet<Capability>,
+    pub body: Vec<VirStmt>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VirParam {
+    pub name: String,
+    pub default: Option<VirExpr>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub enum VirStmt {
+    Let {
+        mutable: bool,
+        name: String,
+        value: VirExpr,
+    },
+    Assign {
+        target: VirAssignTarget,
+        op: AssignOp,
+        value: VirExpr,
+    },
+    Return(Option<VirExpr>),
+    Break,
+    Continue,
+    If {
+        cond: VirExpr,
+        then_body: Vec<VirStmt>,
+        elifs: Vec<(VirExpr, Vec<VirStmt>)>,
+        else_body: Option<Vec<VirStmt>>,
+    },
+    For {
+        var: String,
+        iter: VirExpr,
+        body: Vec<VirStmt>,
+    },
+    While {
+        cond: VirExpr,
+        body: Vec<VirStmt>,
+    },
+    Expr(VirExpr),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub enum VirAssignTarget {
+    Var(String),
+    Index { object: VirExpr, index: VirExpr },
+    Member { object: VirExpr, field: String },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub enum VirExpr {
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Interpolated(Vec<VirInterpPart>),
+    Bool(bool),
+    None,
+    Var(String),
+    List(Vec<VirExpr>),
+    Map(Vec<(VirExpr, VirExpr)>),
+    Unary {
+        op: UnaryOp,
+        expr: Box<VirExpr>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<VirExpr>,
+        right: Box<VirExpr>,
+    },
+    Member {
+        object: Box<VirExpr>,
+        field: String,
+    },
+    Index {
+        object: Box<VirExpr>,
+        index: Box<VirExpr>,
+    },
+    Call {
+        callee: Box<VirExpr>,
+        args: Vec<(Option<String>, VirExpr)>,
+    },
+    When {
+        subject: Box<VirExpr>,
+        arms: Vec<VirWhenArm>,
+    },
+    Cell {
+        allow: BTreeSet<Capability>,
+        timeout_ms: Option<u64>,
+        retry: u32,
+        fuel: Option<u64>,
+        body: Vec<VirStmt>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub enum VirInterpPart {
+    Literal(String),
+    Expr(VirExpr),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VirWhenArm {
+    pub pattern: PatternKind,
+    pub body: Vec<VirStmt>,
+}
+
+pub fn lower(program: &Program) -> VirProgram {
+    let mut ctx = Lowerer {
+        stats: VirStats::default(),
+    };
+
+    let mut records = Vec::new();
+    let mut choices = Vec::new();
+    let mut functions = Vec::new();
+    let mut raw_top = Vec::new();
+
+    for item in &program.items {
+        match item {
+            Item::RecordDecl(r) => {
+                let mut optional_fields = BTreeSet::new();
+                let fields = r
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        if matches!(f.type_ann, TypeExpr::Optional(_)) {
+                            optional_fields.insert(f.name.clone());
+                        }
+                        f.name.clone()
+                    })
+                    .collect();
+                records.push(VirRecord {
+                    name: r.name.clone(),
+                    fields,
+                    optional_fields,
+                });
+            }
+            Item::ChoiceDecl(c) => {
+                let variants = c
+                    .variants
+                    .iter()
+                    .map(|v| VirVariant {
+                        name: v.name.clone(),
+                        fields: v.fields.iter().map(|f| f.name.clone()).collect(),
+                    })
+                    .collect();
+                choices.push(VirChoice {
+                    name: c.name.clone(),
+                    variants,
+                });
+            }
+            Item::FnDecl(f) => {
+                let effect_boundary: BTreeSet<Capability> =
+                    f.needs.iter().map(|c| c.cap).collect();
+                if !effect_boundary.is_empty() {
+                    ctx.stats.effectful_functions += 1;
+                }
+                let params = f
+                    .params
+                    .iter()
+                    .map(|p| VirParam {
+                        name: p.name.clone(),
+                        default: p.default.as_ref().map(|d| ctx.lower_expr(d)),
+                    })
+                    .collect();
+                let body = ctx.lower_block(&f.body);
+                functions.push(VirFn {
+                    name: f.name.clone(),
+                    params,
+                    effect_boundary,
+                    body,
+                });
+            }
+            Item::Stmt(s) => raw_top.push(s.clone()),
+        }
+    }
+
+    let top_level = ctx.lower_block(&raw_top);
+
+    VirProgram {
+        records,
+        choices,
+        functions,
+        top_level,
+        stats: ctx.stats,
+    }
+}
+
+struct Lowerer {
+    stats: VirStats,
+}
+
+impl Lowerer {
+    fn lower_block(&mut self, stmts: &[Stmt]) -> Vec<VirStmt> {
+        let mut out = Vec::new();
+        let mut terminated = false;
+
+        for s in stmts {
+            if terminated {
+                self.stats.dead_stmts_pruned += 1;
+                continue;
+            }
+            match &s.kind {
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    elifs,
+                    else_body,
+                } => {
+                    let c = self.lower_expr(cond);
+                    // Dead-branch pruning for constant conditions
+                    if let VirExpr::Bool(true) = c {
+                        self.stats.dead_stmts_pruned += elifs.len() + usize::from(else_body.is_some());
+                        let mut tb = self.lower_block(then_body);
+                        out.append(&mut tb);
+                        continue;
+                    }
+                    if let VirExpr::Bool(false) = c {
+                        self.stats.dead_stmts_pruned += 1;
+                        let mut remaining: Vec<(VirExpr, Vec<VirStmt>)> = elifs
+                            .iter()
+                            .map(|(ec, eb)| (self.lower_expr(ec), self.lower_block(eb)))
+                            .collect();
+                        if let Some((first_c, first_b)) = remaining.first().cloned() {
+                            remaining.remove(0);
+                            out.push(VirStmt::If {
+                                cond: first_c,
+                                then_body: first_b,
+                                elifs: remaining,
+                                else_body: else_body.as_ref().map(|b| self.lower_block(b)),
+                            });
+                        } else if let Some(eb) = else_body {
+                            let mut lowered = self.lower_block(eb);
+                            out.append(&mut lowered);
+                        }
+                        continue;
+                    }
+                    out.push(VirStmt::If {
+                        cond: c,
+                        then_body: self.lower_block(then_body),
+                        elifs: elifs
+                            .iter()
+                            .map(|(ec, eb)| (self.lower_expr(ec), self.lower_block(eb)))
+                            .collect(),
+                        else_body: else_body.as_ref().map(|b| self.lower_block(b)),
+                    });
+                }
+                StmtKind::Return(val) => {
+                    out.push(VirStmt::Return(val.as_ref().map(|v| self.lower_expr(v))));
+                    terminated = true;
+                }
+                StmtKind::Break => {
+                    out.push(VirStmt::Break);
+                    terminated = true;
+                }
+                StmtKind::Continue => {
+                    out.push(VirStmt::Continue);
+                    terminated = true;
+                }
+                StmtKind::Let {
+                    mutable,
+                    name,
+                    value,
+                    ..
+                } => {
+                    out.push(VirStmt::Let {
+                        mutable: *mutable,
+                        name: name.clone(),
+                        value: self.lower_expr(value),
+                    });
+                }
+                StmtKind::Assign { target, op, value } => {
+                    let vtarget = match target {
+                        AssignTarget::Var(n) => VirAssignTarget::Var(n.clone()),
+                        AssignTarget::Index { object, index } => VirAssignTarget::Index {
+                            object: self.lower_expr(object),
+                            index: self.lower_expr(index),
+                        },
+                        AssignTarget::Member { object, field } => VirAssignTarget::Member {
+                            object: self.lower_expr(object),
+                            field: field.clone(),
+                        },
+                    };
+                    out.push(VirStmt::Assign {
+                        target: vtarget,
+                        op: *op,
+                        value: self.lower_expr(value),
+                    });
+                }
+                StmtKind::For { var, iter, body } => {
+                    out.push(VirStmt::For {
+                        var: var.clone(),
+                        iter: self.lower_expr(iter),
+                        body: self.lower_block(body),
+                    });
+                }
+                StmtKind::While { cond, body } => {
+                    let c = self.lower_expr(cond);
+                    if let VirExpr::Bool(false) = c {
+                        self.stats.dead_stmts_pruned += 1;
+                        continue;
+                    }
+                    out.push(VirStmt::While {
+                        cond: c,
+                        body: self.lower_block(body),
+                    });
+                }
+                StmtKind::Expr(e) => {
+                    out.push(VirStmt::Expr(self.lower_expr(e)));
+                }
+            }
+        }
+
+        out
+    }
+
+    fn lower_expr(&mut self, expr: &Expr) -> VirExpr {
+        match &expr.kind {
+            ExprKind::Int(v) => VirExpr::Int(*v),
+            ExprKind::Float(v) => VirExpr::Float(*v),
+            ExprKind::Text(s) => VirExpr::Text(s.clone()),
+            ExprKind::Bool(b) => VirExpr::Bool(*b),
+            ExprKind::None => VirExpr::None,
+            ExprKind::Ident(n) => VirExpr::Var(n.clone()),
+            ExprKind::Interpolated(parts) => {
+                let lowered: Vec<VirInterpPart> = parts
+                    .iter()
+                    .map(|p| match p {
+                        InterpPart::Literal(l) => VirInterpPart::Literal(l.clone()),
+                        InterpPart::Expr(e) => VirInterpPart::Expr(self.lower_expr(e)),
+                    })
+                    .collect();
+                // Fold all-literal interpolated strings
+                if lowered
+                    .iter()
+                    .all(|p| matches!(p, VirInterpPart::Literal(_)))
+                {
+                    let s: String = lowered
+                        .into_iter()
+                        .filter_map(|p| match p {
+                            VirInterpPart::Literal(l) => Some(l),
+                            _ => None,
+                        })
+                        .collect();
+                    self.stats.constants_folded += 1;
+                    VirExpr::Text(s)
+                } else {
+                    VirExpr::Interpolated(lowered)
+                }
+            }
+            ExprKind::List(items) => {
+                VirExpr::List(items.iter().map(|i| self.lower_expr(i)).collect())
+            }
+            ExprKind::Map(entries) => VirExpr::Map(
+                entries
+                    .iter()
+                    .map(|(k, v)| (self.lower_expr(k), self.lower_expr(v)))
+                    .collect(),
+            ),
+            ExprKind::Unary { op, expr } => {
+                let inner = self.lower_expr(expr);
+                match (op, &inner) {
+                    (UnaryOp::Neg, VirExpr::Int(n)) => {
+                        self.stats.constants_folded += 1;
+                        VirExpr::Int(-n)
+                    }
+                    (UnaryOp::Neg, VirExpr::Float(f)) => {
+                        self.stats.constants_folded += 1;
+                        VirExpr::Float(-f)
+                    }
+                    (UnaryOp::Not, VirExpr::Bool(b)) => {
+                        self.stats.constants_folded += 1;
+                        VirExpr::Bool(!b)
+                    }
+                    _ => VirExpr::Unary {
+                        op: *op,
+                        expr: Box::new(inner),
+                    },
+                }
+            }
+            ExprKind::Binary { op, left, right } => {
+                let l = self.lower_expr(left);
+                let r = self.lower_expr(right);
+                if let Some(folded) = fold_binary(*op, &l, &r) {
+                    self.stats.constants_folded += 1;
+                    folded
+                } else {
+                    VirExpr::Binary {
+                        op: *op,
+                        left: Box::new(l),
+                        right: Box::new(r),
+                    }
+                }
+            }
+            ExprKind::Member { object, field } => VirExpr::Member {
+                object: Box::new(self.lower_expr(object)),
+                field: field.clone(),
+            },
+            ExprKind::Index { object, index } => VirExpr::Index {
+                object: Box::new(self.lower_expr(object)),
+                index: Box::new(self.lower_expr(index)),
+            },
+            ExprKind::Call { callee, args } => VirExpr::Call {
+                callee: Box::new(self.lower_expr(callee)),
+                args: args
+                    .iter()
+                    .map(|a| (a.name.clone(), self.lower_expr(&a.value)))
+                    .collect(),
+            },
+            ExprKind::When { subject, arms } => VirExpr::When {
+                subject: Box::new(self.lower_expr(subject)),
+                arms: arms
+                    .iter()
+                    .map(|a| VirWhenArm {
+                        pattern: a.pattern.kind.clone(),
+                        body: self.lower_block(&a.body),
+                    })
+                    .collect(),
+            },
+            ExprKind::Cell {
+                allow,
+                timeout_ms,
+                retry,
+                fuel,
+                body,
+            } => {
+                self.stats.cell_boundaries += 1;
+                VirExpr::Cell {
+                    allow: allow.iter().map(|c| c.cap).collect(),
+                    timeout_ms: *timeout_ms,
+                    retry: *retry,
+                    fuel: *fuel,
+                    body: self.lower_block(body),
+                }
+            }
+        }
+    }
+}
+
+fn fold_binary(op: BinaryOp, left: &VirExpr, right: &VirExpr) -> Option<VirExpr> {
+    match (op, left, right) {
+        (BinaryOp::Add, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Int(a.checked_add(*b)?)),
+        (BinaryOp::Sub, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Int(a.checked_sub(*b)?)),
+        (BinaryOp::Mul, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Int(a.checked_mul(*b)?)),
+        (BinaryOp::Div, VirExpr::Int(a), VirExpr::Int(b)) if *b != 0 => Some(VirExpr::Int(a / b)),
+        (BinaryOp::Mod, VirExpr::Int(a), VirExpr::Int(b)) if *b != 0 => Some(VirExpr::Int(a % b)),
+        (BinaryOp::Add, VirExpr::Float(a), VirExpr::Float(b)) => Some(VirExpr::Float(a + b)),
+        (BinaryOp::Sub, VirExpr::Float(a), VirExpr::Float(b)) => Some(VirExpr::Float(a - b)),
+        (BinaryOp::Mul, VirExpr::Float(a), VirExpr::Float(b)) => Some(VirExpr::Float(a * b)),
+        (BinaryOp::Div, VirExpr::Float(a), VirExpr::Float(b)) if *b != 0.0 => {
+            Some(VirExpr::Float(a / b))
+        }
+        (BinaryOp::Add, VirExpr::Text(a), VirExpr::Text(b)) => Some(VirExpr::Text(format!("{a}{b}"))),
+        (BinaryOp::And, VirExpr::Bool(a), VirExpr::Bool(b)) => Some(VirExpr::Bool(*a && *b)),
+        (BinaryOp::Or, VirExpr::Bool(a), VirExpr::Bool(b)) => Some(VirExpr::Bool(*a || *b)),
+        (BinaryOp::Eq, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Bool(a == b)),
+        (BinaryOp::Neq, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Bool(a != b)),
+        (BinaryOp::Lt, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Bool(a < b)),
+        (BinaryOp::Le, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Bool(a <= b)),
+        (BinaryOp::Gt, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Bool(a > b)),
+        (BinaryOp::Ge, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Bool(a >= b)),
+        _ => None,
+    }
+}

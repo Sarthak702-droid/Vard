@@ -1,0 +1,1641 @@
+use crate::ast::{AssignOp, BinaryOp, Capability, PatternKind, UnaryOp};
+use crate::manifest::{extract_url_host, CapabilityPolicy};
+use crate::vir::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub enum Value {
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Bool(bool),
+    Unit,
+    None,
+    List(Vec<Value>),
+    Map(BTreeMap<String, Value>),
+    Record {
+        name: String,
+        fields: BTreeMap<String, Value>,
+    },
+    Variant {
+        choice: String,
+        name: String,
+        fields: Vec<(String, Value)>,
+    },
+    Ok(Box<Value>),
+    Broken {
+        kind: String,
+        message: String,
+        attempts: u32,
+    },
+    Response {
+        status: i64,
+        body: String,
+        ok: bool,
+    },
+    Json(serde_json::Value),
+}
+
+impl Value {
+    pub fn display(&self) -> String {
+        match self {
+            Value::Int(n) => n.to_string(),
+            Value::Float(f) => {
+                if f.fract() == 0.0 && f.is_finite() {
+                    format!("{f:.1}")
+                } else {
+                    f.to_string()
+                }
+            }
+            Value::Text(s) => s.clone(),
+            Value::Bool(b) => b.to_string(),
+            Value::Unit => "()".to_string(),
+            Value::None => "none".to_string(),
+            Value::List(items) => {
+                let inner: Vec<String> = items.iter().map(|i| i.repr()).collect();
+                format!("[{}]", inner.join(", "))
+            }
+            Value::Map(map) => {
+                let inner: Vec<String> = map
+                    .iter()
+                    .map(|(k, v)| format!("\"{k}\": {}", v.repr()))
+                    .collect();
+                format!("{{{}}}", inner.join(", "))
+            }
+            Value::Record { name, fields } => {
+                let inner: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", v.repr()))
+                    .collect();
+                format!("{name}({})", inner.join(", "))
+            }
+            Value::Variant { name, fields, .. } => {
+                if fields.is_empty() {
+                    name.clone()
+                } else {
+                    let inner: Vec<String> = fields
+                        .iter()
+                        .map(|(_, v)| v.repr())
+                        .collect();
+                    format!("{name}({})", inner.join(", "))
+                }
+            }
+            Value::Ok(v) => format!("Ok({})", v.repr()),
+            Value::Broken {
+                kind,
+                message,
+                attempts,
+            } => format!("Broken(kind: \"{kind}\", message: \"{message}\", attempts: {attempts})"),
+            Value::Response { status, body, .. } => format!("Response(status: {status}, body: \"{}\")", truncate(body, 60)),
+            Value::Json(v) => v.to_string(),
+        }
+    }
+
+    pub fn repr(&self) -> String {
+        match self {
+            Value::Text(s) => format!("\"{s}\""),
+            other => other.display(),
+        }
+    }
+
+    pub fn is_truthy(&self) -> bool {
+        match self {
+            Value::Bool(b) => *b,
+            Value::None | Value::Unit => false,
+            Value::Int(n) => *n != 0,
+            Value::Float(f) => *f != 0.0,
+            Value::Text(s) => !s.is_empty(),
+            Value::List(v) => !v.is_empty(),
+            Value::Map(m) => !m.is_empty(),
+            _ => true,
+        }
+    }
+
+    pub fn equals(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
+            (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
+            (Value::Text(a), Value::Text(b)) => a == b,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::None, Value::None) => true,
+            (Value::Unit, Value::Unit) => true,
+            (Value::List(a), Value::List(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.equals(y))
+            }
+            (Value::Map(a), Value::Map(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|(k, v)| b.get(k).map(|bv| v.equals(bv)).unwrap_or(false))
+            }
+            (
+                Value::Variant {
+                    name: na,
+                    fields: fa,
+                    ..
+                },
+                Value::Variant {
+                    name: nb,
+                    fields: fb,
+                    ..
+                },
+            ) => {
+                na == nb
+                    && fa.len() == fb.len()
+                    && fa
+                        .iter()
+                        .zip(fb.iter())
+                        .all(|((_, va), (_, vb))| va.equals(vb))
+            }
+            (
+                Value::Record {
+                    name: na,
+                    fields: fa,
+                },
+                Value::Record {
+                    name: nb,
+                    fields: fb,
+                },
+            ) => {
+                na == nb
+                    && fa.len() == fb.len()
+                    && fa
+                        .iter()
+                        .all(|(k, v)| fb.get(k).map(|bv| v.equals(bv)).unwrap_or(false))
+            }
+            (Value::Ok(a), Value::Ok(b)) => a.equals(b),
+            _ => false,
+        }
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let t: String = s.chars().take(max).collect();
+        format!("{t}...")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum RuntimeError {
+    Error { kind: String, message: String },
+    Cancelled,
+    FuelExhausted,
+    Timeout(u64),
+}
+
+impl RuntimeError {
+    pub fn err(kind: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Error {
+            kind: kind.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn kind(&self) -> &str {
+        match self {
+            RuntimeError::Error { kind, .. } => kind,
+            RuntimeError::Cancelled => "cancelled",
+            RuntimeError::FuelExhausted => "fuel_exhausted",
+            RuntimeError::Timeout(_) => "timeout",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            RuntimeError::Error { message, .. } => message.clone(),
+            RuntimeError::Cancelled => "Cell execution cancelled".to_string(),
+            RuntimeError::FuelExhausted => "Cell exceeded execution fuel budget".to_string(),
+            RuntimeError::Timeout(ms) => format!("Cell timed out after {ms}ms"),
+        }
+    }
+}
+
+enum Flow {
+    None,
+    Return(Value),
+    Break,
+    Continue,
+}
+
+#[derive(Clone)]
+pub enum OutputSink {
+    Stdio,
+    Buffer {
+        stdout: Arc<Mutex<String>>,
+        stderr: Arc<Mutex<String>>,
+    },
+}
+
+impl OutputSink {
+    pub fn buffered() -> (Self, Arc<Mutex<String>>, Arc<Mutex<String>>) {
+        let stdout = Arc::new(Mutex::new(String::new()));
+        let stderr = Arc::new(Mutex::new(String::new()));
+        (
+            OutputSink::Buffer {
+                stdout: stdout.clone(),
+                stderr: stderr.clone(),
+            },
+            stdout,
+            stderr,
+        )
+    }
+
+    fn println(&self, text: &str) {
+        match self {
+            OutputSink::Stdio => {
+                println!("{text}");
+                let _ = std::io::stdout().flush();
+            }
+            OutputSink::Buffer { stdout, .. } => {
+                if let Ok(mut buf) = stdout.lock() {
+                    buf.push_str(text);
+                    buf.push('\n');
+                }
+            }
+        }
+    }
+
+    fn eprintln(&self, text: &str) {
+        match self {
+            OutputSink::Stdio => {
+                eprintln!("{text}");
+            }
+            OutputSink::Buffer { stderr, .. } => {
+                if let Ok(mut buf) = stderr.lock() {
+                    buf.push_str(text);
+                    buf.push('\n');
+                }
+            }
+        }
+    }
+}
+
+pub struct RunOutput {
+    pub value: Value,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub fn run(program: &VirProgram, policy: &CapabilityPolicy) -> Result<Value, RuntimeError> {
+    let mut vm = Vm::new(
+        Arc::new(program.clone()),
+        Arc::new(policy.clone()),
+        OutputSink::Stdio,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        None,
+    );
+    vm.execute_program()
+}
+
+pub fn run_captured(
+    program: &VirProgram,
+    policy: &CapabilityPolicy,
+) -> Result<RunOutput, RuntimeError> {
+    let (sink, stdout, stderr) = OutputSink::buffered();
+    let mut vm = Vm::new(
+        Arc::new(program.clone()),
+        Arc::new(policy.clone()),
+        sink,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        None,
+    );
+    let value = vm.execute_program()?;
+    let out = stdout.lock().map(|s| s.clone()).unwrap_or_default();
+    let err = stderr.lock().map(|s| s.clone()).unwrap_or_default();
+    Ok(RunOutput {
+        value,
+        stdout: out,
+        stderr: err,
+    })
+}
+
+#[derive(Clone)]
+struct VarEntry {
+    value: Value,
+    mutable: bool,
+}
+
+struct Vm {
+    program: Arc<VirProgram>,
+    records: HashMap<String, VirRecord>,
+    variants: HashMap<String, (String, Vec<String>)>,
+    functions: HashMap<String, VirFn>,
+    policy: Arc<CapabilityPolicy>,
+    sink: OutputSink,
+    scopes: Vec<HashMap<String, VarEntry>>,
+    /// If Some, we are inside a cell and ONLY these caps are allowed (zero ambient authority!).
+    cell_caps: Option<BTreeSet<Capability>>,
+    /// Active function capability grant stack.
+    fn_caps: Vec<BTreeSet<Capability>>,
+    cancel: Arc<AtomicBool>,
+    fuel_remaining: Option<u64>,
+    deadline: Option<Instant>,
+}
+
+impl Vm {
+    fn new(
+        program: Arc<VirProgram>,
+        policy: Arc<CapabilityPolicy>,
+        sink: OutputSink,
+        cell_caps: Option<BTreeSet<Capability>>,
+        cancel: Arc<AtomicBool>,
+        fuel_remaining: Option<u64>,
+        deadline: Option<Instant>,
+    ) -> Self {
+        let mut records = HashMap::new();
+        for r in &program.records {
+            records.insert(r.name.clone(), r.clone());
+        }
+        let mut variants = HashMap::new();
+        for c in &program.choices {
+            for v in &c.variants {
+                variants.insert(v.name.clone(), (c.name.clone(), v.fields.clone()));
+            }
+        }
+        let mut functions = HashMap::new();
+        for f in &program.functions {
+            functions.insert(f.name.clone(), f.clone());
+        }
+        Self {
+            program,
+            records,
+            variants,
+            functions,
+            policy,
+            sink,
+            scopes: vec![HashMap::new()],
+            cell_caps,
+            fn_caps: Vec::new(),
+            cancel,
+            fuel_remaining,
+            deadline,
+        }
+    }
+
+    fn execute_program(&mut self) -> Result<Value, RuntimeError> {
+        let top = self.program.top_level.clone();
+        let (val, flow) = self.exec_block(&top)?;
+        if let Flow::Return(rv) = flow {
+            return Ok(rv);
+        }
+        if self.functions.contains_key("main") {
+            return self.call_function("main", &[]);
+        }
+        Ok(val)
+    }
+
+    fn tick(&mut self) -> Result<(), RuntimeError> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(RuntimeError::Cancelled);
+        }
+        if let Some(dl) = self.deadline {
+            if Instant::now() >= dl {
+                return Err(RuntimeError::Timeout(0));
+            }
+        }
+        if let Some(ref mut f) = self.fuel_remaining {
+            if *f == 0 {
+                return Err(RuntimeError::FuelExhausted);
+            }
+            *f -= 1;
+        }
+        Ok(())
+    }
+
+    fn check_capability(&self, cap: Capability, url: Option<&str>) -> Result<(), RuntimeError> {
+        if !self.policy.permits(cap) {
+            return Err(RuntimeError::err(
+                "capability_denied",
+                format!("Capability '{}' denied by vard.toml", cap.as_str()),
+            ));
+        }
+        if let Some(allowed) = &self.cell_caps {
+            if !allowed.contains(&cap) {
+                return Err(RuntimeError::err(
+                    "capability_denied",
+                    format!("Capability '{}' not allowed inside this cell", cap.as_str()),
+                ));
+            }
+        } else if let Some(fc) = self.fn_caps.last() {
+            if !fc.contains(&cap) {
+                return Err(RuntimeError::err(
+                    "capability_denied",
+                    format!("Capability '{}' not declared in function `needs`", cap.as_str()),
+                ));
+            }
+        }
+        if cap == Capability::Net {
+            if let Some(u) = url {
+                if let Some(host) = extract_url_host(u) {
+                    if !self.policy.permits_host(&host) {
+                        return Err(RuntimeError::err(
+                            "host_denied",
+                            format!("Network host '{host}' denied by vard.toml policy"),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn snapshot_env(&self) -> HashMap<String, VarEntry> {
+        let mut flat = HashMap::new();
+        for scope in &self.scopes {
+            for (k, v) in scope {
+                flat.insert(k.clone(), v.clone());
+            }
+        }
+        flat
+    }
+
+    fn get_var(&self, name: &str) -> Option<Value> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(entry) = scope.get(name) {
+                return Some(entry.value.clone());
+            }
+        }
+        None
+    }
+
+    fn define_var(&mut self, name: String, value: Value, mutable: bool) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, VarEntry { value, mutable });
+        }
+    }
+
+    fn assign_var(&mut self, name: &str, op: AssignOp, value: Value) -> Result<(), RuntimeError> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(entry) = scope.get_mut(name) {
+                if !entry.mutable {
+                    return Err(RuntimeError::err(
+                        "immutable",
+                        format!("Cannot reassign immutable binding '{name}'"),
+                    ));
+                }
+                entry.value = match op {
+                    AssignOp::Assign => value,
+                    AssignOp::AddAssign => eval_binary(BinaryOp::Add, entry.value.clone(), value)?,
+                    AssignOp::SubAssign => eval_binary(BinaryOp::Sub, entry.value.clone(), value)?,
+                    AssignOp::MulAssign => eval_binary(BinaryOp::Mul, entry.value.clone(), value)?,
+                    AssignOp::DivAssign => eval_binary(BinaryOp::Div, entry.value.clone(), value)?,
+                };
+                return Ok(());
+            }
+        }
+        if op == AssignOp::Assign {
+            self.define_var(name.to_string(), value, false);
+            Ok(())
+        } else {
+            Err(RuntimeError::err(
+                "undefined",
+                format!("Undefined variable '{name}'"),
+            ))
+        }
+    }
+
+    fn exec_block(&mut self, stmts: &[VirStmt]) -> Result<(Value, Flow), RuntimeError> {
+        let mut last = Value::Unit;
+        for s in stmts {
+            self.tick()?;
+            match self.exec_stmt(s)? {
+                (v, Flow::None) => last = v,
+                (v, flow) => return Ok((v, flow)),
+            }
+        }
+        Ok((last, Flow::None))
+    }
+
+    fn exec_stmt(&mut self, stmt: &VirStmt) -> Result<(Value, Flow), RuntimeError> {
+        match stmt {
+            VirStmt::Let {
+                mutable,
+                name,
+                value,
+            } => {
+                let v = self.eval_expr(value)?;
+                self.define_var(name.clone(), v, *mutable);
+                Ok((Value::Unit, Flow::None))
+            }
+            VirStmt::Assign { target, op, value } => {
+                let v = self.eval_expr(value)?;
+                match target {
+                    VirAssignTarget::Var(name) => {
+                        self.assign_var(name, *op, v)?;
+                    }
+                    VirAssignTarget::Index { object, index } => {
+                        let idx = self.eval_expr(index)?;
+                        if let VirExpr::Var(name) = object {
+                            self.assign_index(name, idx, v)?;
+                        }
+                    }
+                    VirAssignTarget::Member { object, field } => {
+                        if let VirExpr::Var(name) = object {
+                            self.assign_member(name, field, v)?;
+                        }
+                    }
+                }
+                Ok((Value::Unit, Flow::None))
+            }
+            VirStmt::Return(opt) => {
+                let v = match opt {
+                    Some(e) => self.eval_expr(e)?,
+                    None => Value::Unit,
+                };
+                Ok((v.clone(), Flow::Return(v)))
+            }
+            VirStmt::Break => Ok((Value::Unit, Flow::Break)),
+            VirStmt::Continue => Ok((Value::Unit, Flow::Continue)),
+            VirStmt::If {
+                cond,
+                then_body,
+                elifs,
+                else_body,
+            } => {
+                let c = self.eval_expr(cond)?;
+                if c.is_truthy() {
+                    return self.exec_block(then_body);
+                }
+                for (ec, eb) in elifs {
+                    if self.eval_expr(ec)?.is_truthy() {
+                        return self.exec_block(eb);
+                    }
+                }
+                if let Some(eb) = else_body {
+                    return self.exec_block(eb);
+                }
+                Ok((Value::Unit, Flow::None))
+            }
+            VirStmt::For { var, iter, body } => {
+                let iterable = self.eval_expr(iter)?;
+                let items: Vec<Value> = match iterable {
+                    Value::List(v) => v,
+                    Value::Text(s) => s.chars().map(|c| Value::Text(c.to_string())).collect(),
+                    Value::Map(m) => m.keys().map(|k| Value::Text(k.clone())).collect(),
+                    other => {
+                        return Err(RuntimeError::err(
+                            "type_error",
+                            format!("Value {} is not iterable", other.repr()),
+                        ));
+                    }
+                };
+                self.scopes.push(HashMap::new());
+                for item in items {
+                    self.tick()?;
+                    self.define_var(var.clone(), item, false);
+                    match self.exec_block(body)? {
+                        (_, Flow::None) | (_, Flow::Continue) => continue,
+                        (_, Flow::Break) => break,
+                        (v, Flow::Return(rv)) => {
+                            self.scopes.pop();
+                            return Ok((v, Flow::Return(rv)));
+                        }
+                    }
+                }
+                self.scopes.pop();
+                Ok((Value::Unit, Flow::None))
+            }
+            VirStmt::While { cond, body } => {
+                while self.eval_expr(cond)?.is_truthy() {
+                    self.tick()?;
+                    match self.exec_block(body)? {
+                        (_, Flow::None) | (_, Flow::Continue) => continue,
+                        (_, Flow::Break) => break,
+                        (v, Flow::Return(rv)) => return Ok((v, Flow::Return(rv))),
+                    }
+                }
+                Ok((Value::Unit, Flow::None))
+            }
+            VirStmt::Expr(e) => {
+                let v = self.eval_expr(e)?;
+                Ok((v, Flow::None))
+            }
+        }
+    }
+
+    fn assign_index(&mut self, name: &str, idx: Value, val: Value) -> Result<(), RuntimeError> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(entry) = scope.get_mut(name) {
+                match (&mut entry.value, idx) {
+                    (Value::List(list), Value::Int(i)) => {
+                        let i = i as usize;
+                        if i >= list.len() {
+                            return Err(RuntimeError::err(
+                                "index_error",
+                                format!("Index {i} out of bounds for list of length {}", list.len()),
+                            ));
+                        }
+                        list[i] = val;
+                        return Ok(());
+                    }
+                    (Value::Map(map), Value::Text(k)) => {
+                        map.insert(k, val);
+                        return Ok(());
+                    }
+                    _ => {
+                        return Err(RuntimeError::err(
+                            "type_error",
+                            format!("Cannot index-assign into '{name}'"),
+                        ));
+                    }
+                }
+            }
+        }
+        Err(RuntimeError::err(
+            "undefined",
+            format!("Undefined variable '{name}'"),
+        ))
+    }
+
+    fn assign_member(&mut self, name: &str, field: &str, val: Value) -> Result<(), RuntimeError> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(entry) = scope.get_mut(name) {
+                if !entry.mutable {
+                    return Err(RuntimeError::err(
+                        "immutable",
+                        format!("Cannot mutate field on immutable binding '{name}'"),
+                    ));
+                }
+                if let Value::Record { fields, .. } = &mut entry.value {
+                    fields.insert(field.to_string(), val);
+                    return Ok(());
+                }
+            }
+        }
+        Err(RuntimeError::err(
+            "type_error",
+            format!("Cannot mutate field '{field}' on '{name}'"),
+        ))
+    }
+
+    fn eval_expr(&mut self, expr: &VirExpr) -> Result<Value, RuntimeError> {
+        self.tick()?;
+        match expr {
+            VirExpr::Int(n) => Ok(Value::Int(*n)),
+            VirExpr::Float(f) => Ok(Value::Float(*f)),
+            VirExpr::Text(s) => Ok(Value::Text(s.clone())),
+            VirExpr::Bool(b) => Ok(Value::Bool(*b)),
+            VirExpr::None => Ok(Value::None),
+            VirExpr::Interpolated(parts) => {
+                let mut out = String::new();
+                for p in parts {
+                    match p {
+                        VirInterpPart::Literal(l) => out.push_str(l),
+                        VirInterpPart::Expr(e) => out.push_str(&self.eval_expr(e)?.display()),
+                    }
+                }
+                Ok(Value::Text(out))
+            }
+            VirExpr::Var(name) => {
+                if let Some(v) = self.get_var(name) {
+                    return Ok(v);
+                }
+                if let Some((choice, fields)) = self.variants.get(name) {
+                    if fields.is_empty() {
+                        return Ok(Value::Variant {
+                            choice: choice.clone(),
+                            name: name.clone(),
+                            fields: Vec::new(),
+                        });
+                    }
+                }
+                Err(RuntimeError::err(
+                    "undefined",
+                    format!("Undefined identifier '{name}'"),
+                ))
+            }
+            VirExpr::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for i in items {
+                    out.push(self.eval_expr(i)?);
+                }
+                Ok(Value::List(out))
+            }
+            VirExpr::Map(entries) => {
+                let mut map = BTreeMap::new();
+                for (k, v) in entries {
+                    let kv = self.eval_expr(k)?.display();
+                    let vv = self.eval_expr(v)?;
+                    map.insert(kv, vv);
+                }
+                Ok(Value::Map(map))
+            }
+            VirExpr::Unary { op, expr } => {
+                let v = self.eval_expr(expr)?;
+                match (op, v) {
+                    (UnaryOp::Neg, Value::Int(n)) => Ok(Value::Int(-n)),
+                    (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
+                    (UnaryOp::Not, other) => Ok(Value::Bool(!other.is_truthy())),
+                    _ => Err(RuntimeError::err("type_error", "Invalid unary operand")),
+                }
+            }
+            VirExpr::Binary { op, left, right } => {
+                // Short-circuiting `and` / `or` with optional fallback semantics!
+                if *op == BinaryOp::Or {
+                    let lv = self.eval_expr(left)?;
+                    return match lv {
+                        Value::None => self.eval_expr(right),
+                        Value::Bool(false) => self.eval_expr(right),
+                        Value::Bool(true) => Ok(Value::Bool(true)),
+                        other => Ok(other),
+                    };
+                }
+                if *op == BinaryOp::And {
+                    let lv = self.eval_expr(left)?;
+                    if !lv.is_truthy() {
+                        return Ok(Value::Bool(false));
+                    }
+                    return Ok(Value::Bool(self.eval_expr(right)?.is_truthy()));
+                }
+                let lv = self.eval_expr(left)?;
+                let rv = self.eval_expr(right)?;
+                eval_binary(*op, lv, rv)
+            }
+            VirExpr::Member { object, field } => {
+                let obj = self.eval_expr(object)?;
+                eval_member(obj, field)
+            }
+            VirExpr::Index { object, index } => {
+                let obj = self.eval_expr(object)?;
+                let idx = self.eval_expr(index)?;
+                match (obj, idx) {
+                    (Value::List(list), Value::Int(i)) => {
+                        let actual = if i < 0 {
+                            (list.len() as i64 + i) as usize
+                        } else {
+                            i as usize
+                        };
+                        list.get(actual).cloned().ok_or_else(|| {
+                            RuntimeError::err(
+                                "index_error",
+                                format!("Index {i} out of bounds (len {})", list.len()),
+                            )
+                        })
+                    }
+                    (Value::Map(map), key) => {
+                        Ok(map.get(&key.display()).cloned().unwrap_or(Value::None))
+                    }
+                    (Value::Text(s), Value::Int(i)) => s
+                        .chars()
+                        .nth(i as usize)
+                        .map(|c| Value::Text(c.to_string()))
+                        .ok_or_else(|| RuntimeError::err("index_error", "String index out of bounds")),
+                    _ => Err(RuntimeError::err("type_error", "Invalid index operation")),
+                }
+            }
+            VirExpr::Call { callee, args } => self.eval_call(callee, args),
+            VirExpr::When { subject, arms } => {
+                let val = self.eval_expr(subject)?;
+                for arm in arms {
+                    let mut bindings = Vec::new();
+                    if match_pattern(&arm.pattern, &val, &mut bindings) {
+                        self.scopes.push(HashMap::new());
+                        for (k, v) in bindings {
+                            self.define_var(k, v, false);
+                        }
+                        let (res, _flow) = self.exec_block(&arm.body)?;
+                        self.scopes.pop();
+                        return Ok(res);
+                    }
+                }
+                Err(RuntimeError::err(
+                    "match_error",
+                    format!("No `when` arm matched value {}", val.repr()),
+                ))
+            }
+            VirExpr::Cell {
+                allow,
+                timeout_ms,
+                retry,
+                fuel,
+                body,
+            } => Ok(self.run_cell(allow, *timeout_ms, *retry, *fuel, body)),
+        }
+    }
+
+    fn eval_call(
+        &mut self,
+        callee: &VirExpr,
+        args: &[(Option<String>, VirExpr)],
+    ) -> Result<Value, RuntimeError> {
+        // Module function call
+        if let VirExpr::Member { object, field } = callee {
+            if let VirExpr::Var(ns) = object.as_ref() {
+                if self.get_var(ns).is_none()
+                    && matches!(
+                        ns.as_str(),
+                        "terminal" | "net" | "files" | "env" | "json" | "math" | "sys"
+                    )
+                {
+                    let mut eval_args = Vec::with_capacity(args.len());
+                    for (_, a) in args {
+                        eval_args.push(self.eval_expr(a)?);
+                    }
+                    return self.call_module(ns, field, &eval_args);
+                }
+            }
+
+            // Method call
+            let obj = self.eval_expr(object)?;
+            let mut eval_args = Vec::with_capacity(args.len());
+            for (_, a) in args {
+                eval_args.push(self.eval_expr(a)?);
+            }
+            return call_method(obj, field, &eval_args);
+        }
+
+        // Direct call
+        if let VirExpr::Var(name) = callee {
+            match name.as_str() {
+                "print" => {
+                    let mut parts = Vec::new();
+                    for (_, a) in args {
+                        parts.push(self.eval_expr(a)?.display());
+                    }
+                    self.sink.println(&parts.join(" "));
+                    return Ok(Value::Unit);
+                }
+                "len" => {
+                    let v = args.first().map(|(_, a)| self.eval_expr(a)).transpose()?.unwrap_or(Value::None);
+                    return match v {
+                        Value::List(l) => Ok(Value::Int(l.len() as i64)),
+                        Value::Map(m) => Ok(Value::Int(m.len() as i64)),
+                        Value::Text(s) => Ok(Value::Int(s.chars().count() as i64)),
+                        _ => Err(RuntimeError::err("type_error", "`len` expects List, Map, or Text")),
+                    };
+                }
+                "text" => {
+                    let v = args.first().map(|(_, a)| self.eval_expr(a)).transpose()?.unwrap_or(Value::None);
+                    return Ok(Value::Text(v.display()));
+                }
+                "int" => {
+                    let v = args.first().map(|(_, a)| self.eval_expr(a)).transpose()?.unwrap_or(Value::Int(0));
+                    return match v {
+                        Value::Int(n) => Ok(Value::Int(n)),
+                        Value::Float(f) => Ok(Value::Int(f as i64)),
+                        Value::Text(s) => s
+                            .trim()
+                            .parse::<i64>()
+                            .map(Value::Int)
+                            .map_err(|_| RuntimeError::err("parse_error", format!("Cannot parse '{s}' as Int"))),
+                        Value::Bool(b) => Ok(Value::Int(i64::from(b))),
+                        _ => Err(RuntimeError::err("type_error", "Cannot convert value to Int")),
+                    };
+                }
+                "float" => {
+                    let v = args.first().map(|(_, a)| self.eval_expr(a)).transpose()?.unwrap_or(Value::Float(0.0));
+                    return match v {
+                        Value::Float(f) => Ok(Value::Float(f)),
+                        Value::Int(n) => Ok(Value::Float(n as f64)),
+                        Value::Text(s) => s
+                            .trim()
+                            .parse::<f64>()
+                            .map(Value::Float)
+                            .map_err(|_| RuntimeError::err("parse_error", format!("Cannot parse '{s}' as Float"))),
+                        _ => Err(RuntimeError::err("type_error", "Cannot convert value to Float")),
+                    };
+                }
+                "range" => {
+                    let mut vals = Vec::new();
+                    for (_, a) in args {
+                        vals.push(self.eval_expr(a)?);
+                    }
+                    let (start, end) = match vals.as_slice() {
+                        [Value::Int(e)] => (0, *e),
+                        [Value::Int(s), Value::Int(e)] => (*s, *e),
+                        _ => return Err(RuntimeError::err("type_error", "`range` expects 1 or 2 Int arguments")),
+                    };
+                    let list = (start..end).map(Value::Int).collect();
+                    return Ok(Value::List(list));
+                }
+                "Ok" => {
+                    let v = args.first().map(|(_, a)| self.eval_expr(a)).transpose()?.unwrap_or(Value::Unit);
+                    return Ok(Value::Ok(Box::new(v)));
+                }
+                "Broken" => {
+                    let v = args.first().map(|(_, a)| self.eval_expr(a)).transpose()?.unwrap_or(Value::None);
+                    let msg = match v {
+                        Value::Text(s) => s,
+                        other => other.display(),
+                    };
+                    return Ok(Value::Broken {
+                        kind: "user_error".to_string(),
+                        message: msg,
+                        attempts: 1,
+                    });
+                }
+                _ => {}
+            }
+
+            // Record constructor
+            if let Some(rec) = self.records.get(name).cloned() {
+                let mut fields = BTreeMap::new();
+                for fname in &rec.fields {
+                    if rec.optional_fields.contains(fname) {
+                        fields.insert(fname.clone(), Value::None);
+                    }
+                }
+                for (idx, (aname, aexpr)) in args.iter().enumerate() {
+                    let val = self.eval_expr(aexpr)?;
+                    if let Some(k) = aname {
+                        fields.insert(k.clone(), val);
+                    } else if let Some(k) = rec.fields.get(idx) {
+                        fields.insert(k.clone(), val);
+                    }
+                }
+                return Ok(Value::Record {
+                    name: rec.name,
+                    fields,
+                });
+            }
+
+            // Choice variant constructor
+            if let Some((choice, field_names)) = self.variants.get(name).cloned() {
+                let mut fields = Vec::new();
+                for (idx, (aname, aexpr)) in args.iter().enumerate() {
+                    let val = self.eval_expr(aexpr)?;
+                    let k = aname
+                        .clone()
+                        .or_else(|| field_names.get(idx).cloned())
+                        .unwrap_or_else(|| format!("_{idx}"));
+                    fields.push((k, val));
+                }
+                return Ok(Value::Variant {
+                    choice,
+                    name: name.clone(),
+                    fields,
+                });
+            }
+
+            // User-defined function
+            return self.call_function(name, args);
+        }
+
+        Err(RuntimeError::err("type_error", "Expression is not callable"))
+    }
+
+    fn call_function(
+        &mut self,
+        name: &str,
+        args: &[(Option<String>, VirExpr)],
+    ) -> Result<Value, RuntimeError> {
+        let func = self
+            .functions
+            .get(name)
+            .cloned()
+            .ok_or_else(|| RuntimeError::err("undefined", format!("Undefined function '{name}'")))?;
+
+        let mut arg_vals: Vec<(Option<String>, Value)> = Vec::with_capacity(args.len());
+        for (n, expr) in args {
+            arg_vals.push((n.clone(), self.eval_expr(expr)?));
+        }
+
+        let mut frame = HashMap::new();
+        for (idx, param) in func.params.iter().enumerate() {
+            let val = if let Some((_, v)) = arg_vals
+                .iter()
+                .find(|(n, _)| n.as_deref() == Some(param.name.as_str()))
+            {
+                v.clone()
+            } else if let Some((None, v)) = arg_vals.get(idx) {
+                v.clone()
+            } else if let Some(def) = &param.default {
+                self.eval_expr(def)?
+            } else {
+                Value::None
+            };
+            frame.insert(
+                param.name.clone(),
+                VarEntry {
+                    value: val,
+                    mutable: false,
+                },
+            );
+        }
+
+        self.scopes.push(frame);
+        self.fn_caps.push(func.effect_boundary.clone());
+        let res = self.exec_block(&func.body);
+        self.fn_caps.pop();
+        self.scopes.pop();
+
+        let (val, flow) = res?;
+        match flow {
+            Flow::Return(rv) => Ok(rv),
+            _ => Ok(val),
+        }
+    }
+
+    fn call_module(&mut self, ns: &str, field: &str, args: &[Value]) -> Result<Value, RuntimeError> {
+        match (ns, field) {
+            ("terminal", "print") => {
+                let text = args.iter().map(|a| a.display()).collect::<Vec<_>>().join(" ");
+                self.sink.println(&text);
+                Ok(Value::Unit)
+            }
+            ("terminal", "eprint") => {
+                let text = args.iter().map(|a| a.display()).collect::<Vec<_>>().join(" ");
+                self.sink.eprintln(&text);
+                Ok(Value::Unit)
+            }
+            ("net", "get") => {
+                let url = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_capability(Capability::Net, Some(&url))?;
+                let timeout = self
+                    .deadline
+                    .map(|dl| dl.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Duration::from_secs(15));
+                let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+                let resp = agent.get(&url).call();
+                match resp {
+                    Ok(r) => {
+                        let status = r.status() as i64;
+                        let body = r
+                            .into_string()
+                            .map_err(|e| RuntimeError::err("network_error", e.to_string()))?;
+                        Ok(Value::Response {
+                            status,
+                            body,
+                            ok: (200..300).contains(&status),
+                        })
+                    }
+                    Err(ureq::Error::Status(code, r)) => {
+                        let body = r.into_string().unwrap_or_default();
+                        Ok(Value::Response {
+                            status: code as i64,
+                            body,
+                            ok: false,
+                        })
+                    }
+                    Err(e) => Err(RuntimeError::err("network_error", e.to_string())),
+                }
+            }
+            ("net", "post") => {
+                let url = args.first().map(|a| a.display()).unwrap_or_default();
+                let body = args.get(1).map(|a| a.display()).unwrap_or_default();
+                self.check_capability(Capability::Net, Some(&url))?;
+                let timeout = self
+                    .deadline
+                    .map(|dl| dl.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Duration::from_secs(15));
+                let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+                match agent
+                    .post(&url)
+                    .set("Content-Type", "application/json")
+                    .send_string(&body)
+                {
+                    Ok(r) => {
+                        let status = r.status() as i64;
+                        let resp_body = r
+                            .into_string()
+                            .map_err(|e| RuntimeError::err("network_error", e.to_string()))?;
+                        Ok(Value::Response {
+                            status,
+                            body: resp_body,
+                            ok: (200..300).contains(&status),
+                        })
+                    }
+                    Err(ureq::Error::Status(code, r)) => {
+                        let resp_body = r.into_string().unwrap_or_default();
+                        Ok(Value::Response {
+                            status: code as i64,
+                            body: resp_body,
+                            ok: false,
+                        })
+                    }
+                    Err(e) => Err(RuntimeError::err("network_error", e.to_string())),
+                }
+            }
+            ("files", "read") => {
+                self.check_capability(Capability::FilesRead, None)?;
+                let path = args.first().map(|a| a.display()).unwrap_or_default();
+                std::fs::read_to_string(&path)
+                    .map(Value::Text)
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to read '{path}': {e}")))
+            }
+            ("files", "exists") => {
+                self.check_capability(Capability::FilesRead, None)?;
+                let path = args.first().map(|a| a.display()).unwrap_or_default();
+                Ok(Value::Bool(std::path::Path::new(&path).exists()))
+            }
+            ("files", "list") => {
+                self.check_capability(Capability::FilesRead, None)?;
+                let path = args.first().map(|a| a.display()).unwrap_or_default();
+                let entries = std::fs::read_dir(&path)
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to list '{path}': {e}")))?;
+                let mut names = Vec::new();
+                for entry in entries.flatten() {
+                    if let Some(n) = entry.file_name().to_str() {
+                        names.push(Value::Text(n.to_string()));
+                    }
+                }
+                names.sort_by_key(|v| v.display());
+                Ok(Value::List(names))
+            }
+            ("files", "write") => {
+                self.check_capability(Capability::FilesWrite, None)?;
+                let path = args.first().map(|a| a.display()).unwrap_or_default();
+                let content = args.get(1).map(|a| a.display()).unwrap_or_default();
+                std::fs::write(&path, content)
+                    .map(|_| Value::Unit)
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to write '{path}': {e}")))
+            }
+            ("files", "append") => {
+                self.check_capability(Capability::FilesWrite, None)?;
+                let path = args.first().map(|a| a.display()).unwrap_or_default();
+                let content = args.get(1).map(|a| a.display()).unwrap_or_default();
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to open '{path}': {e}")))?;
+                f.write_all(content.as_bytes())
+                    .map(|_| Value::Unit)
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to append '{path}': {e}")))
+            }
+            ("files", "delete") => {
+                self.check_capability(Capability::FilesWrite, None)?;
+                let path = args.first().map(|a| a.display()).unwrap_or_default();
+                std::fs::remove_file(&path)
+                    .map(|_| Value::Unit)
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to delete '{path}': {e}")))
+            }
+            ("env", "get") => {
+                self.check_capability(Capability::Env, None)?;
+                let key = args.first().map(|a| a.display()).unwrap_or_default();
+                Ok(match std::env::var(&key) {
+                    Ok(v) => Value::Text(v),
+                    Err(_) => Value::None,
+                })
+            }
+            ("env", "has") => {
+                self.check_capability(Capability::Env, None)?;
+                let key = args.first().map(|a| a.display()).unwrap_or_default();
+                Ok(Value::Bool(std::env::var_os(&key).is_some()))
+            }
+            ("env", "keys") => {
+                self.check_capability(Capability::Env, None)?;
+                let mut keys: Vec<Value> = std::env::vars().map(|(k, _)| Value::Text(k)).collect();
+                keys.sort_by_key(|v| v.display());
+                Ok(Value::List(keys))
+            }
+            ("json", "parse") => {
+                let raw = args.first().map(|a| a.display()).unwrap_or_default();
+                serde_json::from_str(&raw)
+                    .map(Value::Json)
+                    .map_err(|e| RuntimeError::err("json_error", format!("Invalid JSON: {e}")))
+            }
+            ("math", "abs") => match args.first() {
+                Some(Value::Int(n)) => Ok(Value::Int(n.abs())),
+                Some(Value::Float(f)) => Ok(Value::Float(f.abs())),
+                _ => Err(RuntimeError::err("type_error", "`math.abs` expects a number")),
+            },
+            ("math", "floor") => match args.first() {
+                Some(Value::Int(n)) => Ok(Value::Int(*n)),
+                Some(Value::Float(f)) => Ok(Value::Int(f.floor() as i64)),
+                _ => Err(RuntimeError::err("type_error", "`math.floor` expects a number")),
+            },
+            ("math", "ceil") => match args.first() {
+                Some(Value::Int(n)) => Ok(Value::Int(*n)),
+                Some(Value::Float(f)) => Ok(Value::Int(f.ceil() as i64)),
+                _ => Err(RuntimeError::err("type_error", "`math.ceil` expects a number")),
+            },
+            ("math", "sqrt") => match args.first() {
+                Some(Value::Int(n)) => Ok(Value::Float((*n as f64).sqrt())),
+                Some(Value::Float(f)) => Ok(Value::Float(f.sqrt())),
+                _ => Err(RuntimeError::err("type_error", "`math.sqrt` expects a number")),
+            },
+            ("math", "min") => match (args.first(), args.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int(*a.min(b))),
+                (Some(a), Some(b)) => Ok(Value::Float(to_f64(a)?.min(to_f64(b)?))),
+                _ => Err(RuntimeError::err("type_error", "`math.min` expects two numbers")),
+            },
+            ("math", "max") => match (args.first(), args.get(1)) {
+                (Some(Value::Int(a)), Some(Value::Int(b))) => Ok(Value::Int(*a.max(b))),
+                (Some(a), Some(b)) => Ok(Value::Float(to_f64(a)?.max(to_f64(b)?))),
+                _ => Err(RuntimeError::err("type_error", "`math.max` expects two numbers")),
+            },
+            ("sys", "panic") => {
+                let msg = args
+                    .first()
+                    .map(|a| a.display())
+                    .unwrap_or_else(|| "explicit panic".to_string());
+                panic!("{msg}");
+            }
+            ("sys", "sleep") => {
+                let ms = match args.first() {
+                    Some(Value::Int(n)) if *n >= 0 => *n as u64,
+                    _ => 0,
+                };
+                let step = 10u64;
+                let mut elapsed = 0u64;
+                while elapsed < ms {
+                    self.tick()?;
+                    let chunk = (ms - elapsed).min(step);
+                    std::thread::sleep(Duration::from_millis(chunk));
+                    elapsed += chunk;
+                }
+                Ok(Value::Unit)
+            }
+            _ => Err(RuntimeError::err(
+                "undefined",
+                format!("Unknown function '{ns}.{field}'"),
+            )),
+        }
+    }
+
+    /// Executes a `cell` inside an isolated OS thread with panic containment,
+    /// zero shared mutable state, cooperative cancellation, timeout, fuel, and retry policy.
+    fn run_cell(
+        &self,
+        allow: &BTreeSet<Capability>,
+        timeout_ms: Option<u64>,
+        retry: u32,
+        fuel: Option<u64>,
+        body: &[VirStmt],
+    ) -> Value {
+        let max_attempts = retry.saturating_add(1);
+        let env_snapshot = self.snapshot_env();
+        let mut last_kind = "cell_error".to_string();
+        let mut last_msg = "Unknown cell failure".to_string();
+
+        for attempt in 1..=max_attempts {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_worker = cancel.clone();
+            let program = self.program.clone();
+            let policy = self.policy.clone();
+            let sink = self.sink.clone();
+            let allow_clone = allow.clone();
+            let body_clone = body.to_vec();
+            let env_clone = env_snapshot.clone();
+            let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+
+            let (tx, rx) = mpsc::channel();
+
+            std::thread::spawn(move || {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    let mut worker = Vm::new(
+                        program,
+                        policy,
+                        sink,
+                        Some(allow_clone),
+                        cancel_worker,
+                        fuel,
+                        deadline,
+                    );
+                    worker.scopes = vec![env_clone];
+                    worker.exec_block(&body_clone)
+                }));
+
+                let outcome = match result {
+                    Ok(Ok((val, Flow::Return(rv)))) => Ok(rv),
+                    Ok(Ok((val, _))) => Ok(val),
+                    Ok(Err(e)) => Err(e),
+                    Err(payload) => {
+                        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                            (*s).to_string()
+                        } else if let Some(s) = payload.downcast_ref::<String>() {
+                            s.clone()
+                        } else {
+                            "Worker thread panicked".to_string()
+                        };
+                        Err(RuntimeError::err("panic", msg))
+                    }
+                };
+                let _ = tx.send(outcome);
+            });
+
+            let wait_result = match timeout_ms {
+                Some(ms) => match rx.recv_timeout(Duration::from_millis(ms)) {
+                    Ok(res) => res,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        cancel.store(true, Ordering::Relaxed);
+                        Err(RuntimeError::Timeout(ms))
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        Err(RuntimeError::err("panic", "Worker thread aborted unexpectedly"))
+                    }
+                },
+                None => rx.recv().unwrap_or_else(|_| {
+                    Err(RuntimeError::err("panic", "Worker thread aborted unexpectedly"))
+                }),
+            };
+
+            match wait_result {
+                Ok(val) => return Value::Ok(Box::new(val)),
+                Err(err) => {
+                    last_kind = err.kind().to_string();
+                    last_msg = err.message();
+                    if attempt < max_attempts {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        Value::Broken {
+            kind: last_kind,
+            message: last_msg,
+            attempts: max_attempts,
+        }
+    }
+}
+
+fn to_f64(v: &Value) -> Result<f64, RuntimeError> {
+    match v {
+        Value::Int(n) => Ok(*n as f64),
+        Value::Float(f) => Ok(*f),
+        _ => Err(RuntimeError::err("type_error", "Expected numeric value")),
+    }
+}
+
+fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, RuntimeError> {
+    match op {
+        BinaryOp::Add => match (left, right) {
+            (Value::Int(a), Value::Int(b)) => a
+                .checked_add(b)
+                .map(Value::Int)
+                .ok_or_else(|| RuntimeError::err("overflow", "Integer addition overflow")),
+            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a + b)),
+            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a as f64 + b)),
+            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a + b as f64)),
+            (Value::Text(a), Value::Text(b)) => Ok(Value::Text(format!("{a}{b}"))),
+            (Value::List(mut a), Value::List(b)) => {
+                a.extend(b);
+                Ok(Value::List(a))
+            }
+            (a, b) => Err(RuntimeError::err(
+                "type_error",
+                format!("Cannot add {} and {}", a.repr(), b.repr()),
+            )),
+        },
+        BinaryOp::Sub => match (left, right) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.wrapping_sub(b))),
+            (a, b) => Ok(Value::Float(to_f64(&a)? - to_f64(&b)?)),
+        },
+        BinaryOp::Mul => match (left, right) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.wrapping_mul(b))),
+            (a, b) => Ok(Value::Float(to_f64(&a)? * to_f64(&b)?)),
+        },
+        BinaryOp::Div => match (left, right) {
+            (Value::Int(_), Value::Int(0)) => Err(RuntimeError::err("div_by_zero", "Division by zero")),
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a / b)),
+            (a, b) => {
+                let d = to_f64(&b)?;
+                if d == 0.0 {
+                    return Err(RuntimeError::err("div_by_zero", "Division by zero"));
+                }
+                Ok(Value::Float(to_f64(&a)? / d))
+            }
+        },
+        BinaryOp::Mod => match (left, right) {
+            (Value::Int(_), Value::Int(0)) => Err(RuntimeError::err("div_by_zero", "Modulo by zero")),
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a % b)),
+            (a, b) => Ok(Value::Float(to_f64(&a)? % to_f64(&b)?)),
+        },
+        BinaryOp::Eq | BinaryOp::Is => Ok(Value::Bool(left.equals(&right))),
+        BinaryOp::Neq => Ok(Value::Bool(!left.equals(&right))),
+        BinaryOp::Lt => match (left, right) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a < b)),
+            (Value::Text(a), Value::Text(b)) => Ok(Value::Bool(a < b)),
+            (a, b) => Ok(Value::Bool(to_f64(&a)? < to_f64(&b)?)),
+        },
+        BinaryOp::Le => match (left, right) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a <= b)),
+            (Value::Text(a), Value::Text(b)) => Ok(Value::Bool(a <= b)),
+            (a, b) => Ok(Value::Bool(to_f64(&a)? <= to_f64(&b)?)),
+        },
+        BinaryOp::Gt => match (left, right) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a > b)),
+            (Value::Text(a), Value::Text(b)) => Ok(Value::Bool(a > b)),
+            (a, b) => Ok(Value::Bool(to_f64(&a)? > to_f64(&b)?)),
+        },
+        BinaryOp::Ge => match (left, right) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a >= b)),
+            (Value::Text(a), Value::Text(b)) => Ok(Value::Bool(a >= b)),
+            (a, b) => Ok(Value::Bool(to_f64(&a)? >= to_f64(&b)?)),
+        },
+        BinaryOp::In => match right {
+            Value::List(list) => Ok(Value::Bool(list.iter().any(|item| item.equals(&left)))),
+            Value::Map(map) => Ok(Value::Bool(map.contains_key(&left.display()))),
+            Value::Text(hay) => Ok(Value::Bool(hay.contains(&left.display()))),
+            _ => Err(RuntimeError::err("type_error", "Right-hand side of `in` must be List, Map, or Text")),
+        },
+        BinaryOp::And | BinaryOp::Or => unreachable!("handled with short-circuit"),
+    }
+}
+
+fn eval_member(obj: Value, field: &str) -> Result<Value, RuntimeError> {
+    match obj {
+        Value::Record { name, fields } => fields.get(field).cloned().ok_or_else(|| {
+            RuntimeError::err("field_error", format!("Record '{name}' has no field '{field}'"))
+        }),
+        Value::Broken {
+            kind,
+            message,
+            attempts,
+        } => match field {
+            "kind" => Ok(Value::Text(kind)),
+            "message" => Ok(Value::Text(message)),
+            "attempts" => Ok(Value::Int(attempts as i64)),
+            _ => Err(RuntimeError::err(
+                "field_error",
+                format!("CellError has no field '{field}'"),
+            )),
+        },
+        Value::Response { status, body, ok } => match field {
+            "status" => Ok(Value::Int(status)),
+            "body" | "text" => Ok(Value::Text(body)),
+            "ok" => Ok(Value::Bool(ok)),
+            "json" => serde_json::from_str(&body)
+                .map(Value::Json)
+                .map_err(|e| RuntimeError::err("json_error", format!("Response body is not valid JSON: {e}"))),
+            _ => Err(RuntimeError::err(
+                "field_error",
+                format!("Response has no field '{field}'"),
+            )),
+        },
+        Value::Map(map) => Ok(map.get(field).cloned().unwrap_or(Value::None)),
+        other => Err(RuntimeError::err(
+            "field_error",
+            format!("Value {} has no field '{field}'", other.repr()),
+        )),
+    }
+}
+
+fn call_method(obj: Value, method: &str, args: &[Value]) -> Result<Value, RuntimeError> {
+    match (obj, method) {
+        (Value::Json(v), "get_int") => {
+            let key = args.first().map(|a| a.display()).unwrap_or_default();
+            v.get(&key)
+                .and_then(|x| x.as_i64())
+                .map(Value::Int)
+                .ok_or_else(|| RuntimeError::err("json_error", format!("JSON key '{key}' is not an Int")))
+        }
+        (Value::Json(v), "get_float") => {
+            let key = args.first().map(|a| a.display()).unwrap_or_default();
+            v.get(&key)
+                .and_then(|x| x.as_f64())
+                .map(Value::Float)
+                .ok_or_else(|| RuntimeError::err("json_error", format!("JSON key '{key}' is not a Float")))
+        }
+        (Value::Json(v), "get_text") => {
+            let key = args.first().map(|a| a.display()).unwrap_or_default();
+            v.get(&key)
+                .and_then(|x| x.as_str())
+                .map(|s| Value::Text(s.to_string()))
+                .ok_or_else(|| RuntimeError::err("json_error", format!("JSON key '{key}' is not Text")))
+        }
+        (Value::Json(v), "get_bool") => {
+            let key = args.first().map(|a| a.display()).unwrap_or_default();
+            v.get(&key)
+                .and_then(|x| x.as_bool())
+                .map(Value::Bool)
+                .ok_or_else(|| RuntimeError::err("json_error", format!("JSON key '{key}' is not a Bool")))
+        }
+        (Value::Json(v), "has") => {
+            let key = args.first().map(|a| a.display()).unwrap_or_default();
+            Ok(Value::Bool(v.get(&key).is_some()))
+        }
+        (Value::Text(s), "len") => Ok(Value::Int(s.chars().count() as i64)),
+        (Value::Text(s), "upper") => Ok(Value::Text(s.to_uppercase())),
+        (Value::Text(s), "lower") => Ok(Value::Text(s.to_lowercase())),
+        (Value::Text(s), "trim") => Ok(Value::Text(s.trim().to_string())),
+        (Value::Text(s), "split") => {
+            let sep = args.first().map(|a| a.display()).unwrap_or_else(|| " ".to_string());
+            Ok(Value::List(s.split(&sep).map(|p| Value::Text(p.to_string())).collect()))
+        }
+        (Value::Text(s), "contains") => {
+            let sub = args.first().map(|a| a.display()).unwrap_or_default();
+            Ok(Value::Bool(s.contains(&sub)))
+        }
+        (Value::Text(s), "starts_with") => {
+            let sub = args.first().map(|a| a.display()).unwrap_or_default();
+            Ok(Value::Bool(s.starts_with(&sub)))
+        }
+        (Value::Text(s), "ends_with") => {
+            let sub = args.first().map(|a| a.display()).unwrap_or_default();
+            Ok(Value::Bool(s.ends_with(&sub)))
+        }
+        (Value::Text(s), "replace") => {
+            let from = args.first().map(|a| a.display()).unwrap_or_default();
+            let to = args.get(1).map(|a| a.display()).unwrap_or_default();
+            Ok(Value::Text(s.replace(&from, &to)))
+        }
+        (Value::List(list), "len") => Ok(Value::Int(list.len() as i64)),
+        (Value::List(list), "contains") => {
+            let target = args.first().cloned().unwrap_or(Value::None);
+            Ok(Value::Bool(list.iter().any(|i| i.equals(&target))))
+        }
+        (Value::List(list), "join") => {
+            let sep = args.first().map(|a| a.display()).unwrap_or_default();
+            let parts: Vec<String> = list.iter().map(|i| i.display()).collect();
+            Ok(Value::Text(parts.join(&sep)))
+        }
+        (Value::Map(map), "len") => Ok(Value::Int(map.len() as i64)),
+        (Value::Map(map), "contains") => {
+            let key = args.first().map(|a| a.display()).unwrap_or_default();
+            Ok(Value::Bool(map.contains_key(&key)))
+        }
+        (v, "to_text") => Ok(Value::Text(v.display())),
+        (v, "to_int") => match v {
+            Value::Int(n) => Ok(Value::Int(n)),
+            Value::Float(f) => Ok(Value::Int(f as i64)),
+            Value::Text(s) => s
+                .trim()
+                .parse::<i64>()
+                .map(Value::Int)
+                .map_err(|_| RuntimeError::err("parse_error", format!("Cannot convert '{s}' to Int"))),
+            _ => Err(RuntimeError::err("type_error", "Cannot convert to Int")),
+        },
+        (v, "to_float") => match v {
+            Value::Float(f) => Ok(Value::Float(f)),
+            Value::Int(n) => Ok(Value::Float(n as f64)),
+            Value::Text(s) => s
+                .trim()
+                .parse::<f64>()
+                .map(Value::Float)
+                .map_err(|_| RuntimeError::err("parse_error", format!("Cannot convert '{s}' to Float"))),
+            _ => Err(RuntimeError::err("type_error", "Cannot convert to Float")),
+        },
+        (other, m) => Err(RuntimeError::err(
+            "method_error",
+            format!("Value {} has no method '{m}'", other.repr()),
+        )),
+    }
+}
+
+fn match_pattern(
+    pattern: &PatternKind,
+    val: &Value,
+    bindings: &mut Vec<(String, Value)>,
+) -> bool {
+    match pattern {
+        PatternKind::Wildcard => true,
+        PatternKind::Ident(name) => {
+            bindings.push((name.clone(), val.clone()));
+            true
+        }
+        PatternKind::None => matches!(val, Value::None),
+        PatternKind::Bool(b) => matches!(val, Value::Bool(vb) if vb == b),
+        PatternKind::Int(n) => matches!(val, Value::Int(vn) if vn == n),
+        PatternKind::Float(f) => matches!(val, Value::Float(vf) if vf == f),
+        PatternKind::Text(s) => matches!(val, Value::Text(vs) if vs == s),
+        PatternKind::Variant {
+            name,
+            bindings: pbinds,
+        } => match val {
+            Value::Ok(inner) if name == "Ok" => {
+                if let Some(b) = pbinds.first() {
+                    bindings.push((b.clone(), *inner.clone()));
+                }
+                true
+            }
+            Value::Broken {
+                kind,
+                message,
+                attempts,
+            } if name == "Broken" => {
+                if let Some(b) = pbinds.first() {
+                    bindings.push((
+                        b.clone(),
+                        Value::Broken {
+                            kind: kind.clone(),
+                            message: message.clone(),
+                            attempts: *attempts,
+                        },
+                    ));
+                }
+                true
+            }
+            Value::Variant {
+                name: vname,
+                fields,
+                ..
+            } if vname == name => {
+                for (idx, b) in pbinds.iter().enumerate() {
+                    let fval = fields
+                        .get(idx)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or(Value::None);
+                    bindings.push((b.clone(), fval));
+                }
+                true
+            }
+            _ => false,
+        },
+    }
+}
