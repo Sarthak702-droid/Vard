@@ -1,4 +1,5 @@
 /target/
 /dist/
 *.vir.json
+*.vsix
 .DS_Store

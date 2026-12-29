@@ -4,7 +4,15 @@ version = "0.1.0"
 edition = "2021"
 description = "Zero-trust, fault-isolated programming language with compile-time capabilities and isolated Cells."
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/vard-lang/vard"
+repository = "https://github.com/Sarthak702-droid/Vard"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.{ archive-format }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [[bin]]
 name = "vard"
