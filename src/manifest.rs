@@ -30,6 +30,8 @@ fn default_vard_version() -> String {
 pub struct PackageCapabilities {
     #[serde(default)]
     pub allow: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -66,6 +68,15 @@ pub struct CapabilityPolicy {
     /// Optional directory confinement roots for `files.write:<dir>`.
     pub allowed_write_paths: Vec<PathBuf>,
     pub files_write_restricted: bool,
+    /// Optional env variable allowlist (`env:PORT` or `env:APP_*`).
+    pub allowed_env_keys: BTreeSet<String>,
+    pub env_restricted: bool,
+    /// Explicit deny rules (`deny = [...]` in vard.toml) — ALWAYS override `allow`!
+    pub denied_caps: BTreeSet<Capability>,
+    pub denied_net_hosts: BTreeSet<String>,
+    pub denied_read_paths: Vec<PathBuf>,
+    pub denied_write_paths: Vec<PathBuf>,
+    pub denied_env_keys: BTreeSet<String>,
 }
 
 impl CapabilityPolicy {
@@ -74,6 +85,10 @@ impl CapabilityPolicy {
     }
 
     pub fn from_allow_list(rules: &[String]) -> Result<Self, String> {
+        Self::from_rules(rules, &[])
+    }
+
+    pub fn from_rules(allow_rules: &[String], deny_rules: &[String]) -> Result<Self, String> {
         let mut allowed_caps = BTreeSet::new();
         let mut allowed_net_hosts = BTreeSet::new();
         let mut net_host_restricted = false;
@@ -81,8 +96,10 @@ impl CapabilityPolicy {
         let mut files_read_restricted = false;
         let mut allowed_write_paths = Vec::new();
         let mut files_write_restricted = false;
+        let mut allowed_env_keys = BTreeSet::new();
+        let mut env_restricted = false;
 
-        for rule in rules {
+        for rule in allow_rules {
             let trimmed = rule.trim();
             if let Some(host) = trimmed.strip_prefix("net:") {
                 if host.is_empty() {
@@ -105,12 +122,42 @@ impl CapabilityPolicy {
                 allowed_caps.insert(Capability::FilesWrite);
                 allowed_write_paths.push(resolve_policy_root(Path::new(dir)));
                 files_write_restricted = true;
+            } else if let Some(key) = trimmed.strip_prefix("env:") {
+                if key.is_empty() {
+                    return Err("Empty key in 'env:' capability rule".to_string());
+                }
+                allowed_caps.insert(Capability::Env);
+                allowed_env_keys.insert(key.to_string());
+                env_restricted = true;
             } else if let Some(cap) = Capability::from_dotted(trimmed) {
                 allowed_caps.insert(cap);
             } else {
                 return Err(format!(
-                    "Unknown capability rule '{trimmed}' in vard.toml (valid: net, net:<host>, files.read, files.read:<dir>, files.write, files.write:<dir>, env)"
+                    "Unknown capability rule '{trimmed}' in vard.toml (valid: net, net:<host>, files.read, files.read:<dir>, files.write, files.write:<dir>, env, env:<KEY>)"
                 ));
+            }
+        }
+
+        let mut denied_caps = BTreeSet::new();
+        let mut denied_net_hosts = BTreeSet::new();
+        let mut denied_read_paths = Vec::new();
+        let mut denied_write_paths = Vec::new();
+        let mut denied_env_keys = BTreeSet::new();
+
+        for rule in deny_rules {
+            let trimmed = rule.trim();
+            if let Some(host) = trimmed.strip_prefix("net:") {
+                denied_net_hosts.insert(host.to_lowercase());
+            } else if let Some(dir) = trimmed.strip_prefix("files.read:") {
+                denied_read_paths.push(resolve_policy_root(Path::new(dir)));
+            } else if let Some(dir) = trimmed.strip_prefix("files.write:") {
+                denied_write_paths.push(resolve_policy_root(Path::new(dir)));
+            } else if let Some(key) = trimmed.strip_prefix("env:") {
+                denied_env_keys.insert(key.to_string());
+            } else if let Some(cap) = Capability::from_dotted(trimmed) {
+                denied_caps.insert(cap);
+            } else {
+                return Err(format!("Unknown deny rule '{trimmed}' in vard.toml"));
             }
         }
 
@@ -122,10 +169,20 @@ impl CapabilityPolicy {
             files_read_restricted,
             allowed_write_paths,
             files_write_restricted,
+            allowed_env_keys,
+            env_restricted,
+            denied_caps,
+            denied_net_hosts,
+            denied_read_paths,
+            denied_write_paths,
+            denied_env_keys,
         })
     }
 
     pub fn permits(&self, cap: Capability) -> bool {
+        if self.denied_caps.contains(&cap) {
+            return false;
+        }
         match &self.allowed_caps {
             None => true,
             Some(set) => set.contains(&cap),
@@ -136,30 +193,57 @@ impl CapabilityPolicy {
         if !self.permits(Capability::Net) {
             return false;
         }
+        let target = host.trim_end_matches('.').to_lowercase();
+        let matches_rule = |rule: &str| {
+            rule == "*"
+                || target == rule
+                || (rule.starts_with("*.") && target.ends_with(&rule[1..]))
+        };
+        if self.denied_net_hosts.iter().any(|d| matches_rule(d)) {
+            return false;
+        }
         if !self.net_host_restricted {
             return true;
         }
-        let target = host.to_lowercase();
-        self.allowed_net_hosts.iter().any(|allowed| {
-            allowed == "*"
-                || target == *allowed
-                || (allowed.starts_with("*.") && target.ends_with(&allowed[1..]))
-        })
+        self.allowed_net_hosts.iter().any(|a| matches_rule(a))
+    }
+
+    pub fn permits_env(&self, key: &str) -> bool {
+        if !self.permits(Capability::Env) {
+            return false;
+        }
+        let matches_key = |rule: &str| {
+            if let Some(prefix) = rule.strip_suffix('*') {
+                key.starts_with(prefix)
+            } else {
+                key == rule
+            }
+        };
+        if self.denied_env_keys.iter().any(|d| matches_key(d)) {
+            return false;
+        }
+        if !self.env_restricted {
+            return true;
+        }
+        self.allowed_env_keys.iter().any(|a| matches_key(a))
     }
 
     /// Confines filesystem operations to scoped directory roots when specified
-    /// (`files.read:<dir>` or `files.write:<dir>`), blocking `..` traversal and
-    /// symlinks resolving outside allowed roots.
+    /// (`files.read:<dir>` or `files.write:<dir>`), blocking `..` traversal,
+    /// `deny` subtrees, and symlinks resolving outside allowed roots.
     pub fn permits_path(&self, cap: Capability, raw_path: &str) -> bool {
         if !self.permits(cap) {
             return false;
         }
-        let (restricted, roots) = match cap {
-            Capability::FilesRead => (self.files_read_restricted, &self.allowed_read_paths),
-            Capability::FilesWrite => (self.files_write_restricted, &self.allowed_write_paths),
+        if raw_path.contains('\0') {
+            return false;
+        }
+        let (restricted, roots, deny_roots) = match cap {
+            Capability::FilesRead => (self.files_read_restricted, &self.allowed_read_paths, &self.denied_read_paths),
+            Capability::FilesWrite => (self.files_write_restricted, &self.allowed_write_paths, &self.denied_write_paths),
             _ => return true,
         };
-        if !restricted {
+        if !restricted && deny_roots.is_empty() {
             return true;
         }
 
@@ -167,6 +251,12 @@ impl CapabilityPolicy {
         let Some(target) = target else {
             return false;
         };
+        if deny_roots.iter().any(|d| target.starts_with(d)) {
+            return false;
+        }
+        if !restricted {
+            return true;
+        }
         roots.iter().any(|root| target.starts_with(root))
     }
 }
@@ -232,13 +322,20 @@ impl Manifest {
     }
 
     pub fn find_upward(start: &Path) -> Result<Option<(PathBuf, Self)>, String> {
-        let mut dir = if start.is_file() {
-            match start.parent() {
-                Some(parent) => parent.to_path_buf(),
-                None => return Ok(None),
-            }
+        let abs_start = if start.is_absolute() {
+            start.to_path_buf()
+        } else if let Ok(cwd) = std::env::current_dir() {
+            normalize_lexical(&cwd.join(start))
         } else {
             start.to_path_buf()
+        };
+        let mut dir = if abs_start.is_file() {
+            match abs_start.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                _ => return Ok(None),
+            }
+        } else {
+            abs_start
         };
         loop {
             let candidate = dir.join("vard.toml");
@@ -254,8 +351,8 @@ impl Manifest {
 
     pub fn policy(&self) -> Result<CapabilityPolicy, String> {
         match &self.capabilities {
-            Some(caps) => CapabilityPolicy::from_allow_list(&caps.allow),
-            None => CapabilityPolicy::from_allow_list(&[]),
+            Some(caps) => CapabilityPolicy::from_rules(&caps.allow, &caps.deny),
+            None => CapabilityPolicy::from_rules(&[], &[]),
         }
     }
 

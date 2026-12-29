@@ -2,6 +2,8 @@ use crate::ast::*;
 use crate::diagnostics::{Diagnostic, Span};
 use crate::lexer::{tokenize, tokenize_with_offset, StrPart, Token, TokenKind};
 
+const MAX_PARSE_DEPTH: usize = 128;
+
 pub fn parse(source: &str, file: &str) -> (Program, Vec<Diagnostic>) {
     let (tokens, mut diagnostics) = tokenize(source, file);
     let mut parser = Parser {
@@ -9,6 +11,7 @@ pub fn parse(source: &str, file: &str) -> (Program, Vec<Diagnostic>) {
         pos: 0,
         file: file.to_string(),
         diagnostics: Vec::new(),
+        depth: 0,
     };
     let program = parser.parse_program();
     diagnostics.extend(parser.diagnostics);
@@ -21,6 +24,7 @@ pub fn parse_tokens(tokens: Vec<Token>, file: &str) -> (Program, Vec<Diagnostic>
         pos: 0,
         file: file.to_string(),
         diagnostics: Vec::new(),
+        depth: 0,
     };
     let program = parser.parse_program();
     (program, parser.diagnostics)
@@ -31,6 +35,7 @@ struct Parser {
     pos: usize,
     file: String,
     diagnostics: Vec<Diagnostic>,
+    depth: usize,
 }
 
 impl Parser {
@@ -159,9 +164,19 @@ impl Parser {
                 TokenKind::Import => {
                     let start = self.advance().span;
                     match self.peek_kind().clone() {
-                        TokenKind::Ident(name) => {
-                            let tok = self.advance();
-                            items.push(Item::Import { module: name, span: start.join(tok.span) });
+                        TokenKind::Ident(mut name) => {
+                            let mut end_span = self.advance().span;
+                            while matches!(self.peek_kind(), TokenKind::Dot) {
+                                self.advance();
+                                if let TokenKind::Ident(part) = self.peek_kind().clone() {
+                                    end_span = self.advance().span;
+                                    name.push('.');
+                                    name.push_str(&part);
+                                } else {
+                                    break;
+                                }
+                            }
+                            items.push(Item::Import { module: name, span: start.join(end_span) });
                         }
                         TokenKind::Str(path) => {
                             let tok = self.advance();
@@ -482,7 +497,33 @@ impl Parser {
         Some(ty)
     }
 
+    fn enter_depth(&mut self, what: &str) -> bool {
+        if self.depth >= MAX_PARSE_DEPTH {
+            let tok = self.peek().clone();
+            self.diagnostics.push(Diagnostic::error(
+                "E0201",
+                format!("Maximum nesting depth ({MAX_PARSE_DEPTH}) exceeded while parsing {what}"),
+                &self.file,
+                tok.span,
+                "Deeply nested syntax can exhaust the compiler stack (parser-bomb defense).",
+                "Simplify or flatten nested expressions/blocks.",
+            ));
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
     fn parse_block(&mut self) -> Option<Vec<Stmt>> {
+        if !self.enter_depth("block") {
+            return None;
+        }
+        let res = self.parse_block_inner();
+        self.depth = self.depth.saturating_sub(1);
+        res
+    }
+
+    fn parse_block_inner(&mut self) -> Option<Vec<Stmt>> {
         if matches!(self.peek_kind(), TokenKind::Newline) {
             self.skip_newlines();
             if !matches!(self.peek_kind(), TokenKind::Indent) {
@@ -712,6 +753,15 @@ impl Parser {
     }
 
     fn parse_expr(&mut self, min_bp: u8) -> Option<Expr> {
+        if !self.enter_depth("expression") {
+            return None;
+        }
+        let res = self.parse_expr_inner(min_bp);
+        self.depth = self.depth.saturating_sub(1);
+        res
+    }
+
+    fn parse_expr_inner(&mut self, min_bp: u8) -> Option<Expr> {
         let mut left = self.parse_prefix()?;
 
         loop {
@@ -872,6 +922,7 @@ impl Parser {
                                 pos: 0,
                                 file: self.file.clone(),
                                 diagnostics: Vec::new(),
+                                depth: self.depth + 1,
                             };
                             if let Some(expr) = sub_parser.parse_expr(0) {
                                 interp.push(InterpPart::Expr(expr));

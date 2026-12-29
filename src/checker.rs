@@ -20,6 +20,7 @@ pub enum Ty {
     Json,
     Response,
     CellError,
+    Secret,
     Unknown,
 }
 
@@ -40,6 +41,7 @@ impl Ty {
             Ty::Json => "Json".into(),
             Ty::Response => "Response".into(),
             Ty::CellError => "CellError".into(),
+            Ty::Secret => "Secret".into(),
             Ty::Unknown => "Unknown".into(),
         }
     }
@@ -172,6 +174,7 @@ impl Checker {
                 "Json" => Ty::Json,
                 "Response" => Ty::Response,
                 "CellError" => Ty::CellError,
+                "Secret" => Ty::Secret,
                 other if self.records.contains_key(other) => Ty::Record(other.to_string()),
                 other if self.choices.contains_key(other) => Ty::Choice(other.to_string()),
                 _ => Ty::Unknown,
@@ -851,11 +854,8 @@ impl Checker {
                         return Ty::Choice(choice_name.clone());
                     }
                 }
-                // Known module namespaces
-                if matches!(
-                    name.as_str(),
-                    "terminal" | "net" | "files" | "env" | "json" | "math" | "sys"
-                ) {
+                // Known module namespaces (core + stdlib + `std` prefix)
+                if name == "std" || crate::stdlib::is_stdlib_module(name) {
                     return Ty::Unknown;
                 }
                 if self.functions.contains_key(name) || self.records.contains_key(name) {
@@ -928,6 +928,7 @@ impl Checker {
                             Ty::Float
                         }
                         (Ty::Text, Ty::Text) => Ty::Text,
+                        (Ty::Secret, Ty::Text) | (Ty::Text, Ty::Secret) | (Ty::Secret, Ty::Secret) => Ty::Secret,
                         (Ty::List(a), Ty::List(_)) => Ty::List(a),
                         (Ty::Unknown, t) | (t, Ty::Unknown) => t,
                         (a, b) => {
@@ -1090,94 +1091,122 @@ impl Checker {
     }
 
     fn check_call(&mut self, callee: &Expr, args: &[CallArg], span: Span) -> Ty {
-        // Module function call: `net.get(...)`, `files.read(...)`, `terminal.print(...)`, etc.
+        // Module function call: `net.get(...)`, `crypto.sha256(...)`, `std.crypto.sha256(...)`, etc.
         if let ExprKind::Member { object, field } = &callee.kind {
-            if let ExprKind::Ident(ns) = &object.kind {
-                if self.lookup(ns).is_none() {
+            let resolved_ns: Option<&str> = match &object.kind {
+                ExprKind::Ident(ns) if self.lookup(ns).is_none() => Some(ns.as_str()),
+                ExprKind::Member { object: inner, field: mod_name } => {
+                    if let ExprKind::Ident(prefix) = &inner.kind {
+                        if prefix == "std" && self.lookup("std").is_none() {
+                            Some(mod_name.as_str())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(raw_ns) = resolved_ns {
+                let ns = crate::stdlib::normalize_module_name(raw_ns);
+                if crate::stdlib::is_stdlib_module(ns) {
                     let arg_tys: Vec<Ty> = args.iter().map(|a| self.check_expr(&a.value)).collect();
-                    match (ns.as_str(), field.as_str()) {
+                    match (ns, field.as_str()) {
                         ("terminal", "print") | ("terminal", "eprint") => return Ty::Unit,
-                        ("net", "get") | ("net", "post") | ("net", "request") => {
+                        ("net", "get") | ("net", "post") | ("net", "request") | ("net", "get_with") | ("net", "post_with")
+                        | ("http", "get") | ("http", "post") | ("http", "put") | ("http", "delete") | ("http", "request") => {
                             self.require_capability(
                                 Capability::Net,
                                 span,
-                                &format!("Call to 'net.{field}'"),
+                                &format!("Call to '{ns}.{field}'"),
                             );
-                            self.check_url_policy(args, span);
+                            let url_idx = if field == "request" { 1 } else { 0 };
+                            if let Some(url_arg) = args.get(url_idx) {
+                                self.check_url_policy(std::slice::from_ref(url_arg), span);
+                            }
                             return Ty::Response;
                         }
-                        ("files", "read") => {
-                            self.require_capability(
-                                Capability::FilesRead,
-                                span,
-                                "Call to 'files.read'",
-                            );
+                        ("files", "read") | ("fs", "read") => {
+                            self.require_capability(Capability::FilesRead, span, &format!("Call to '{ns}.read'"));
                             self.check_path_policy(Capability::FilesRead, args, span);
                             return Ty::Text;
                         }
-                        ("files", "exists") => {
-                            self.require_capability(
-                                Capability::FilesRead,
-                                span,
-                                "Call to 'files.exists'",
-                            );
-                            self.check_path_policy(Capability::FilesRead, args, span);
-                            return Ty::Bool;
-                        }
-                        ("files", "list") => {
-                            self.require_capability(
-                                Capability::FilesRead,
-                                span,
-                                "Call to 'files.list'",
-                            );
+                        ("files", "read_lines") | ("fs", "read_lines") => {
+                            self.require_capability(Capability::FilesRead, span, &format!("Call to '{ns}.read_lines'"));
                             self.check_path_policy(Capability::FilesRead, args, span);
                             return Ty::List(Box::new(Ty::Text));
                         }
-                        ("files", "write") | ("files", "append") | ("files", "delete") => {
-                            self.require_capability(
-                                Capability::FilesWrite,
-                                span,
-                                &format!("Call to 'files.{field}'"),
-                            );
+                        ("files", "read_json") | ("fs", "read_json") => {
+                            self.require_capability(Capability::FilesRead, span, &format!("Call to '{ns}.read_json'"));
+                            self.check_path_policy(Capability::FilesRead, args, span);
+                            return Ty::Json;
+                        }
+                        ("files", "exists") | ("fs", "exists")
+                        | ("files", "is_file") | ("fs", "is_file")
+                        | ("files", "is_dir") | ("fs", "is_dir") => {
+                            self.require_capability(Capability::FilesRead, span, &format!("Call to '{ns}.{field}'"));
+                            self.check_path_policy(Capability::FilesRead, args, span);
+                            return Ty::Bool;
+                        }
+                        ("files", "size") | ("fs", "size") => {
+                            self.require_capability(Capability::FilesRead, span, &format!("Call to '{ns}.size'"));
+                            self.check_path_policy(Capability::FilesRead, args, span);
+                            return Ty::Int;
+                        }
+                        ("files", "list") | ("fs", "list") => {
+                            self.require_capability(Capability::FilesRead, span, &format!("Call to '{ns}.list'"));
+                            self.check_path_policy(Capability::FilesRead, args, span);
+                            return Ty::List(Box::new(Ty::Text));
+                        }
+                        ("files", "write") | ("files", "write_json") | ("files", "append") | ("files", "delete") | ("files", "mkdir")
+                        | ("fs", "write") | ("fs", "write_json") | ("fs", "append") | ("fs", "delete") | ("fs", "mkdir") => {
+                            self.require_capability(Capability::FilesWrite, span, &format!("Call to '{ns}.{field}'"));
                             self.check_path_policy(Capability::FilesWrite, args, span);
                             return Ty::Unit;
                         }
+                        ("files", "copy") | ("fs", "copy") => {
+                            self.require_capability(Capability::FilesRead, span, &format!("Call to '{ns}.copy'"));
+                            self.require_capability(Capability::FilesWrite, span, &format!("Call to '{ns}.copy'"));
+                            if let Some(src) = args.first() {
+                                self.check_path_policy(Capability::FilesRead, std::slice::from_ref(src), span);
+                            }
+                            if let Some(dst) = args.get(1) {
+                                self.check_path_policy(Capability::FilesWrite, std::slice::from_ref(dst), span);
+                            }
+                            return Ty::Unit;
+                        }
                         ("env", "get") => {
-                            self.require_capability(
-                                Capability::Env,
-                                span,
-                                "Call to 'env.get'",
-                            );
+                            self.require_capability(Capability::Env, span, "Call to 'env.get'");
                             return Ty::Optional(Box::new(Ty::Text));
                         }
+                        ("env", "get_secret") | ("secret", "from_env") => {
+                            self.require_capability(Capability::Env, span, &format!("Call to '{ns}.{field}'"));
+                            return Ty::Optional(Box::new(Ty::Secret));
+                        }
+                        ("env", "require") => {
+                            self.require_capability(Capability::Env, span, "Call to 'env.require'");
+                            return Ty::Text;
+                        }
                         ("env", "has") => {
-                            self.require_capability(
-                                Capability::Env,
-                                span,
-                                "Call to 'env.has'",
-                            );
+                            self.require_capability(Capability::Env, span, "Call to 'env.has'");
                             return Ty::Bool;
                         }
                         ("env", "keys") => {
-                            self.require_capability(
-                                Capability::Env,
-                                span,
-                                "Call to 'env.keys'",
-                            );
+                            self.require_capability(Capability::Env, span, "Call to 'env.keys'");
                             return Ty::List(Box::new(Ty::Text));
                         }
-                        ("json", "parse") => return Ty::Json,
-                        ("math", "abs") => {
-                            return arg_tys.first().cloned().unwrap_or(Ty::Float);
-                        }
+                        ("math", "abs") => return arg_tys.first().cloned().unwrap_or(Ty::Float),
                         ("math", "floor") | ("math", "ceil") => return Ty::Int,
                         ("math", "sqrt") => return Ty::Float,
-                        ("math", "min") | ("math", "max") => {
-                            return arg_tys.first().cloned().unwrap_or(Ty::Float);
-                        }
+                        ("math", "min") | ("math", "max") => return arg_tys.first().cloned().unwrap_or(Ty::Float),
                         ("sys", "panic") => return Ty::Unknown,
                         ("sys", "sleep") => return Ty::Unit,
-                        _ => {}
+                        _ => {
+                            if let Some(ret_ty) = crate::stdlib::check_pure_stdlib_call(ns, field, &arg_tys) {
+                                return ret_ty;
+                            }
+                        }
                     }
                 }
             }
@@ -1192,19 +1221,41 @@ impl Checker {
                 (Ty::Json, "get_float") => Ty::Float,
                 (Ty::Json, "get_text") => Ty::Text,
                 (Ty::Json, "get_bool") => Ty::Bool,
+                (Ty::Json, "get_opt_text") => Ty::Optional(Box::new(Ty::Text)),
+                (Ty::Json, "get_opt_int") => Ty::Optional(Box::new(Ty::Int)),
+                (Ty::Json, "get_opt_float") => Ty::Optional(Box::new(Ty::Float)),
+                (Ty::Json, "get_opt_bool") => Ty::Optional(Box::new(Ty::Bool)),
+                (Ty::Json, "get_list") => Ty::List(Box::new(Ty::Unknown)),
+                (Ty::Json, "keys") => Ty::List(Box::new(Ty::Text)),
                 (Ty::Json, "has") => Ty::Bool,
                 (Ty::Text, "len") | (Ty::List(_), "len") | (Ty::Map(_, _), "len") => Ty::Int,
                 (Ty::Text, "upper")
                 | (Ty::Text, "lower")
                 | (Ty::Text, "trim")
-                | (Ty::Text, "replace") => Ty::Text,
-                (Ty::Text, "split") => Ty::List(Box::new(Ty::Text)),
+                | (Ty::Text, "replace")
+                | (Ty::Text, "strip_prefix")
+                | (Ty::Text, "strip_suffix")
+                | (Ty::Text, "repeat") => Ty::Text,
+                (Ty::Text, "split") | (Ty::Text, "lines") | (Ty::Text, "words") | (Ty::Text, "chars") => Ty::List(Box::new(Ty::Text)),
+                (Ty::Text, "index_of") | (Ty::Text, "count") => Ty::Int,
                 (Ty::Text, "contains")
                 | (Ty::Text, "starts_with")
                 | (Ty::Text, "ends_with")
+                | (Ty::Text, "is_empty")
                 | (Ty::List(_), "contains")
-                | (Ty::Map(_, _), "contains") => Ty::Bool,
+                | (Ty::List(_), "is_empty")
+                | (Ty::Map(_, _), "contains")
+                | (Ty::Map(_, _), "has")
+                | (Ty::Map(_, _), "is_empty") => Ty::Bool,
                 (Ty::List(_), "join") => Ty::Text,
+                (Ty::List(t), "first") | (Ty::List(t), "last") => Ty::Optional(t.clone()),
+                (Ty::List(t), "reverse") | (Ty::List(t), "sort") | (Ty::List(t), "unique") | (Ty::List(t), "slice") => Ty::List(t.clone()),
+                (Ty::List(_), "sum") => Ty::Unknown,
+                (Ty::Map(_, _), "keys") => Ty::List(Box::new(Ty::Text)),
+                (Ty::Map(_, v), "values") => Ty::List(v.clone()),
+                (Ty::Map(_, v), "get") => Ty::Optional(v.clone()),
+                (Ty::Secret, "is_empty") => Ty::Bool,
+                (Ty::Secret, "redacted") => Ty::Text,
                 (_, "to_text") => Ty::Text,
                 (_, "to_int") => Ty::Int,
                 (_, "to_float") => Ty::Float,

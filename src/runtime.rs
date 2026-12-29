@@ -1,5 +1,11 @@
 use crate::ast::{AssignOp, BinaryOp, Capability, PatternKind, UnaryOp};
+use crate::audit::AuditLogger;
 use crate::manifest::{extract_url_host, CapabilityPolicy};
+use crate::security::{
+    reject_crlf_and_null, reject_null_byte, reject_symlink_target, safe_atomic_write,
+    validate_http_headers, validate_http_method, validate_http_url, validate_json_safety,
+    validate_safe_path, SecretVault, MAX_HTTP_REQUEST_BYTES,
+};
 use crate::vir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -63,6 +69,8 @@ pub enum Value {
         ok: bool,
     },
     Json(serde_json::Value),
+    /// Taint-tracked credential: always renders as [REDACTED] in display/repr/logs/JSON.
+    Secret(String),
 }
 
 impl Value {
@@ -117,12 +125,14 @@ impl Value {
             } => format!("Broken(kind: \"{kind}\", message: \"{message}\", attempts: {attempts})"),
             Value::Response { status, body, .. } => format!("Response(status: {status}, body: \"{}\")", truncate(body, 60)),
             Value::Json(v) => v.to_string(),
+            Value::Secret(_) => "[REDACTED]".to_string(),
         }
     }
 
     pub fn repr(&self) -> String {
         match self {
             Value::Text(s) => format!("\"{s}\""),
+            Value::Secret(_) => "[REDACTED]".to_string(),
             other => other.display(),
         }
     }
@@ -147,6 +157,7 @@ impl Value {
             (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
             (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
             (Value::Text(a), Value::Text(b)) => a == b,
+            (Value::Secret(a), Value::Secret(b)) => crate::stdlib::crypto_mod::constant_time_eq(a.as_bytes(), b.as_bytes()),
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::None, Value::None) => true,
             (Value::Unit, Value::Unit) => true,
@@ -310,6 +321,14 @@ pub struct RunOutput {
 }
 
 pub fn run(program: &VirProgram, policy: &CapabilityPolicy) -> Result<Value, RuntimeError> {
+    run_with_audit(program, policy, None)
+}
+
+pub fn run_with_audit(
+    program: &VirProgram,
+    policy: &CapabilityPolicy,
+    audit_log: Option<AuditLogger>,
+) -> Result<Value, RuntimeError> {
     let mut vm = Vm::new(
         Arc::new(program.clone()),
         Arc::new(policy.clone()),
@@ -318,6 +337,8 @@ pub fn run(program: &VirProgram, policy: &CapabilityPolicy) -> Result<Value, Run
         Arc::new(AtomicBool::new(false)),
         None,
         None,
+        audit_log,
+        SecretVault::new(),
     );
     vm.execute_program()
 }
@@ -325,6 +346,14 @@ pub fn run(program: &VirProgram, policy: &CapabilityPolicy) -> Result<Value, Run
 pub fn run_captured(
     program: &VirProgram,
     policy: &CapabilityPolicy,
+) -> Result<RunOutput, RuntimeError> {
+    run_captured_with_audit(program, policy, None)
+}
+
+pub fn run_captured_with_audit(
+    program: &VirProgram,
+    policy: &CapabilityPolicy,
+    audit_log: Option<AuditLogger>,
 ) -> Result<RunOutput, RuntimeError> {
     let (sink, stdout, stderr) = OutputSink::buffered();
     let mut vm = Vm::new(
@@ -335,6 +364,8 @@ pub fn run_captured(
         Arc::new(AtomicBool::new(false)),
         None,
         None,
+        audit_log,
+        SecretVault::new(),
     );
     let value = vm.execute_program()?;
     let out = stdout.lock().map(|s| s.clone()).unwrap_or_default();
@@ -370,6 +401,8 @@ struct Vm {
     call_depth: usize,
     memory_bytes: usize,
     memory_limit: Option<usize>,
+    audit_log: Option<AuditLogger>,
+    secrets: SecretVault,
 }
 
 impl Vm {
@@ -381,6 +414,8 @@ impl Vm {
         cancel: Arc<AtomicBool>,
         fuel_remaining: Option<u64>,
         deadline: Option<Instant>,
+        audit_log: Option<AuditLogger>,
+        secrets: SecretVault,
     ) -> Self {
         let is_cell = cell_caps.is_some();
         let mut records = HashMap::new();
@@ -413,6 +448,8 @@ impl Vm {
             call_depth: 0,
             memory_bytes: 0,
             memory_limit: if is_cell { Some(DEFAULT_CELL_MEMORY_LIMIT) } else { None },
+            audit_log,
+            secrets,
         }
     }
 
@@ -446,40 +483,45 @@ impl Vm {
         Ok(())
     }
 
+    fn audit(&self, capability: &str, target: Option<&str>, allowed: bool, reason: Option<&str>) {
+        if let Some(ref logger) = self.audit_log {
+            logger.record(capability, target, allowed, reason, self.cell_caps.is_some());
+        }
+    }
+
     fn check_capability(&self, cap: Capability, url: Option<&str>) -> Result<(), RuntimeError> {
         if !self.policy.permits(cap) {
-            return Err(RuntimeError::err(
-                "capability_denied",
-                format!("Capability '{}' denied by vard.toml", cap.as_str()),
-            ));
+            let msg = format!("Capability '{}' denied by vard.toml", cap.as_str());
+            self.audit(cap.as_str(), url, false, Some(&msg));
+            return Err(RuntimeError::err("capability_denied", msg));
         }
         if let Some(allowed) = &self.cell_caps {
             if !allowed.contains(&cap) {
-                return Err(RuntimeError::err(
-                    "capability_denied",
-                    format!("Capability '{}' not allowed inside this cell", cap.as_str()),
-                ));
+                let msg = format!("Capability '{}' not allowed inside this cell", cap.as_str());
+                self.audit(cap.as_str(), url, false, Some(&msg));
+                return Err(RuntimeError::err("capability_denied", msg));
             }
         } else if let Some(fc) = self.fn_caps.last() {
             if !fc.contains(&cap) {
-                return Err(RuntimeError::err(
-                    "capability_denied",
-                    format!("Capability '{}' not declared in function `needs`", cap.as_str()),
-                ));
+                let msg = format!("Capability '{}' not declared in function `needs`", cap.as_str());
+                self.audit(cap.as_str(), url, false, Some(&msg));
+                return Err(RuntimeError::err("capability_denied", msg));
             }
         }
         if cap == Capability::Net {
             if let Some(u) = url {
                 if let Some(host) = extract_url_host(u) {
                     if !self.policy.permits_host(&host) {
-                        return Err(RuntimeError::err(
-                            "host_denied",
-                            format!("Network host '{host}' denied by vard.toml policy"),
-                        ));
+                        let msg = format!("Network host '{host}' denied by vard.toml policy");
+                        self.audit(cap.as_str(), Some(&host), false, Some(&msg));
+                        return Err(RuntimeError::err("host_denied", msg));
                     }
+                    self.audit(cap.as_str(), Some(&host), true, None);
+                    return Ok(());
                 }
             }
         }
+        self.audit(cap.as_str(), url, true, None);
         Ok(())
     }
 
@@ -497,15 +539,33 @@ impl Vm {
     }
 
     fn check_path_capability(&self, cap: Capability, path: &str) -> Result<(), RuntimeError> {
+        validate_safe_path(path).map_err(|msg| {
+            self.audit(cap.as_str(), Some(path), false, Some(&msg));
+            RuntimeError::err("security_blocked", msg)
+        })?;
         self.check_capability(cap, None)?;
         if !self.policy.permits_path(cap, path) {
-            return Err(RuntimeError::err(
-                "path_denied",
-                format!(
-                    "Path '{path}' denied by scoped '{}' policy in vard.toml",
-                    cap.as_str()
-                ),
-            ));
+            let msg = format!(
+                "Path '{path}' denied by scoped '{}' policy in vard.toml",
+                cap.as_str()
+            );
+            self.audit(cap.as_str(), Some(path), false, Some(&msg));
+            return Err(RuntimeError::err("path_denied", msg));
+        }
+        self.audit(cap.as_str(), Some(path), true, None);
+        Ok(())
+    }
+
+    fn check_env_capability(&self, key: &str) -> Result<(), RuntimeError> {
+        reject_null_byte(key, "env var").map_err(|msg| {
+            self.audit("env", Some(key), false, Some(&msg));
+            RuntimeError::err("security_blocked", msg)
+        })?;
+        self.check_capability(Capability::Env, Some(key))?;
+        if !self.policy.permits_env(key) {
+            let msg = format!("Environment variable '{key}' denied by vard.toml policy");
+            self.audit("env", Some(key), false, Some(&msg));
+            return Err(RuntimeError::err("env_denied", msg));
         }
         Ok(())
     }
@@ -546,7 +606,22 @@ impl Vm {
                 }
                 entry.value = match op {
                     AssignOp::Assign => value,
-                    AssignOp::AddAssign => eval_binary(BinaryOp::Add, entry.value.clone(), value)?,
+                    AssignOp::AddAssign => {
+                        let next = eval_binary(BinaryOp::Add, entry.value.clone(), value)?;
+                        if self.memory_limit.is_some() {
+                            let bytes = estimate_value_bytes(&next);
+                            self.memory_bytes = self.memory_bytes.saturating_add(bytes);
+                            if let Some(limit) = self.memory_limit {
+                                if self.memory_bytes > limit {
+                                    return Err(RuntimeError::err(
+                                        "memory_limit",
+                                        format!("Cell exceeded memory budget ({limit} bytes)"),
+                                    ));
+                                }
+                            }
+                        }
+                        next
+                    }
                     AssignOp::SubAssign => eval_binary(BinaryOp::Sub, entry.value.clone(), value)?,
                     AssignOp::MulAssign => eval_binary(BinaryOp::Mul, entry.value.clone(), value)?,
                     AssignOp::DivAssign => eval_binary(BinaryOp::Div, entry.value.clone(), value)?,
@@ -827,7 +902,11 @@ impl Vm {
                 }
                 let lv = self.eval_expr(left)?;
                 let rv = self.eval_expr(right)?;
-                eval_binary(*op, lv, rv)
+                let res = eval_binary(*op, lv, rv)?;
+                if matches!(op, BinaryOp::Add) && matches!(res, Value::Text(_) | Value::Secret(_) | Value::List(_)) {
+                    self.charge_memory(estimate_value_bytes(&res))?;
+                }
+                Ok(res)
             }
             VirExpr::Member { object, field } => {
                 let obj = self.eval_expr(object)?;
@@ -896,21 +975,31 @@ impl Vm {
         callee: &VirExpr,
         args: &[(Option<String>, VirExpr)],
     ) -> Result<Value, RuntimeError> {
-        // Module function call
+        // Module function call: `<mod>.<fn>(...)` or `std.<mod>.<fn>(...)`
         if let VirExpr::Member { object, field } = callee {
-            if let VirExpr::Var(ns) = object.as_ref() {
-                if self.get_var(ns).is_none()
-                    && matches!(
-                        ns.as_str(),
-                        "terminal" | "net" | "files" | "env" | "json" | "math" | "sys"
-                    )
-                {
-                    let mut eval_args = Vec::with_capacity(args.len());
-                    for (_, a) in args {
-                        eval_args.push(self.eval_expr(a)?);
-                    }
-                    return self.call_module(ns, field, &eval_args);
+            let mod_ns: Option<&str> = match object.as_ref() {
+                VirExpr::Var(ns) if self.get_var(ns).is_none() && crate::stdlib::is_stdlib_module(ns) => {
+                    Some(ns.as_str())
                 }
+                VirExpr::Member { object: inner, field: mname } => {
+                    if let VirExpr::Var(prefix) = inner.as_ref() {
+                        if prefix == "std" && self.get_var("std").is_none() && crate::stdlib::is_stdlib_module(mname) {
+                            Some(mname.as_str())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(ns) = mod_ns {
+                let mut eval_args = Vec::with_capacity(args.len());
+                for (_, a) in args {
+                    eval_args.push(self.eval_expr(a)?);
+                }
+                return self.call_module(ns, field, &eval_args);
             }
 
             // Method call
@@ -919,7 +1008,14 @@ impl Vm {
             for (_, a) in args {
                 eval_args.push(self.eval_expr(a)?);
             }
-            return call_method(obj, field, &eval_args);
+            let res = call_method(obj, field, &eval_args)?;
+            if matches!(res, Value::Text(_) | Value::Secret(_) | Value::List(_) | Value::Map(_)) {
+                self.charge_memory(estimate_value_bytes(&res))?;
+            }
+            if let Value::Secret(ref raw) = res {
+                self.secrets.register(raw);
+            }
+            return Ok(res);
         }
 
         // Direct call
@@ -930,7 +1026,8 @@ impl Vm {
                     for (_, a) in args {
                         parts.push(self.eval_expr(a)?.display());
                     }
-                    self.sink.println(&parts.join(" "));
+                    let line = self.secrets.scrub(&parts.join(" "));
+                    self.sink.println(&line);
                     return Ok(Value::Unit);
                 }
                 "len" => {
@@ -1116,12 +1213,14 @@ impl Vm {
         match (ns, field) {
             ("terminal", "print") => {
                 let text = args.iter().map(|a| a.display()).collect::<Vec<_>>().join(" ");
-                self.sink.println(&text);
+                let safe = self.secrets.scrub(&text);
+                self.sink.println(&safe);
                 Ok(Value::Unit)
             }
             ("terminal", "eprint") => {
                 let text = args.iter().map(|a| a.display()).collect::<Vec<_>>().join(" ");
-                self.sink.eprintln(&text);
+                let safe = self.secrets.scrub(&text);
+                self.sink.eprintln(&safe);
                 Ok(Value::Unit)
             }
             ("net", "get") => {
@@ -1136,9 +1235,10 @@ impl Vm {
             ("files", "read") => {
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
                 self.check_path_capability(Capability::FilesRead, &path)?;
-                std::fs::read_to_string(&path)
-                    .map(Value::Text)
-                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to read '{path}': {e}")))
+                let content = std::fs::read_to_string(&path)
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to read '{path}': {e}")))?;
+                self.charge_memory(content.len())?;
+                Ok(Value::Text(content))
             }
             ("files", "exists") => {
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
@@ -1163,13 +1263,15 @@ impl Vm {
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
                 self.check_path_capability(Capability::FilesWrite, &path)?;
                 let content = args.get(1).map(|a| a.display()).unwrap_or_default();
-                std::fs::write(&path, content)
+                safe_atomic_write(std::path::Path::new(&path), content.as_bytes())
                     .map(|_| Value::Unit)
-                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to write '{path}': {e}")))
+                    .map_err(|msg| RuntimeError::err("security_blocked", msg))
             }
             ("files", "append") => {
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
                 self.check_path_capability(Capability::FilesWrite, &path)?;
+                reject_symlink_target(std::path::Path::new(&path))
+                    .map_err(|msg| RuntimeError::err("security_blocked", msg))?;
                 let content = args.get(1).map(|a| a.display()).unwrap_or_default();
                 let mut f = std::fs::OpenOptions::new()
                     .create(true)
@@ -1183,31 +1285,38 @@ impl Vm {
             ("files", "delete") => {
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
                 self.check_path_capability(Capability::FilesWrite, &path)?;
+                reject_symlink_target(std::path::Path::new(&path))
+                    .map_err(|msg| RuntimeError::err("security_blocked", msg))?;
                 std::fs::remove_file(&path)
                     .map(|_| Value::Unit)
                     .map_err(|e| RuntimeError::err("io_error", format!("Failed to delete '{path}': {e}")))
             }
             ("env", "get") => {
-                self.check_capability(Capability::Env, None)?;
                 let key = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_env_capability(&key)?;
                 Ok(match std::env::var(&key) {
                     Ok(v) => Value::Text(v),
                     Err(_) => Value::None,
                 })
             }
             ("env", "has") => {
-                self.check_capability(Capability::Env, None)?;
                 let key = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_env_capability(&key)?;
                 Ok(Value::Bool(std::env::var_os(&key).is_some()))
             }
             ("env", "keys") => {
                 self.check_capability(Capability::Env, None)?;
-                let mut keys: Vec<Value> = std::env::vars().map(|(k, _)| Value::Text(k)).collect();
+                let mut keys: Vec<Value> = std::env::vars()
+                    .filter(|(k, _)| self.policy.permits_env(k))
+                    .map(|(k, _)| Value::Text(k))
+                    .collect();
                 keys.sort_by_key(|v| v.display());
                 Ok(Value::List(keys))
             }
             ("json", "parse") => {
                 let raw = args.first().map(|a| a.display()).unwrap_or_default();
+                validate_json_safety(&raw)
+                    .map_err(|msg| RuntimeError::err("dos_blocked", msg))?;
                 serde_json::from_str(&raw)
                     .map(Value::Json)
                     .map_err(|e| RuntimeError::err("json_error", format!("Invalid JSON: {e}")))
@@ -1264,10 +1373,206 @@ impl Vm {
                 }
                 Ok(Value::Unit)
             }
-            _ => Err(RuntimeError::err(
-                "undefined",
-                format!("Unknown function '{ns}.{field}'"),
-            )),
+            // Secret module — zero-leak taint-tracked credentials
+            ("secret", "wrap") => {
+                let raw = match args.first() {
+                    Some(Value::Secret(s)) => s.clone(),
+                    Some(v) => v.display(),
+                    None => String::new(),
+                };
+                self.secrets.register(&raw);
+                Ok(Value::Secret(raw))
+            }
+            ("secret", "from_env") | ("env", "get_secret") => {
+                let key = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_env_capability(&key)?;
+                self.audit("secret.from_env", Some(&key), true, None);
+                Ok(match std::env::var(&key) {
+                    Ok(v) => {
+                        self.secrets.register(&v);
+                        Value::Secret(v)
+                    }
+                    Err(_) => Value::None,
+                })
+            }
+            ("secret", "bearer") => {
+                let raw = match args.first() {
+                    Some(Value::Secret(s)) => s.clone(),
+                    Some(v) => v.display(),
+                    None => String::new(),
+                };
+                self.secrets.register(&raw);
+                let out = format!("Bearer {raw}");
+                self.secrets.register(&out);
+                Ok(Value::Secret(out))
+            }
+            ("secret", "prefix") => {
+                let pfx = args.first().map(|a| a.display()).unwrap_or_default();
+                let raw = match args.get(1) {
+                    Some(Value::Secret(s)) => s.clone(),
+                    Some(v) => v.display(),
+                    None => String::new(),
+                };
+                self.secrets.register(&raw);
+                let out = format!("{pfx}{raw}");
+                self.secrets.register(&out);
+                Ok(Value::Secret(out))
+            }
+            ("secret", "is_secret") => {
+                Ok(Value::Bool(matches!(args.first(), Some(Value::Secret(_)))))
+            }
+            ("secret", "reveal") => {
+                self.audit("secret.reveal", None, true, Some("explicit unmask"));
+                let raw = match args.first() {
+                    Some(Value::Secret(s)) => s.clone(),
+                    Some(v) => v.display(),
+                    None => String::new(),
+                };
+                Ok(Value::Text(raw))
+            }
+            // Structured JSON logger with automatic Secret redaction
+            ("log", level @ ("debug" | "info" | "warn" | "error")) => {
+                let msg = args.first().map(|a| a.display()).unwrap_or_default();
+                let mut obj = serde_json::Map::new();
+                obj.insert("ts".to_string(), serde_json::Value::String(crate::stdlib::time_mod::now_iso()));
+                obj.insert("level".to_string(), serde_json::Value::String(level.to_uppercase()));
+                obj.insert("msg".to_string(), serde_json::Value::String(msg));
+                if let Some(fields_val) = args.get(1) {
+                    obj.insert("fields".to_string(), crate::stdlib::data_mod::value_to_json(fields_val));
+                }
+                let line = self.secrets.scrub(&serde_json::Value::Object(obj).to_string());
+                if level == "error" || level == "warn" {
+                    self.sink.eprintln(&line);
+                } else {
+                    self.sink.println(&line);
+                }
+                Ok(Value::Unit)
+            }
+            // Full HTTP client with custom headers & transparent Secret wire injection
+            ("http", "get") | ("net", "get_with") => {
+                let url = args.first().map(|a| a.display()).unwrap_or_default();
+                let headers = extract_headers(args.get(1));
+                self.http_request_with_headers("GET", &url, None, &headers)
+            }
+            ("http", "post") | ("net", "post_with") => {
+                let url = args.first().map(|a| a.display()).unwrap_or_default();
+                let body = args.get(1).map(|a| a.display()).unwrap_or_default();
+                let headers = extract_headers(args.get(2));
+                self.http_request_with_headers("POST", &url, Some(&body), &headers)
+            }
+            ("http", "put") => {
+                let url = args.first().map(|a| a.display()).unwrap_or_default();
+                let body = args.get(1).map(|a| a.display()).unwrap_or_default();
+                let headers = extract_headers(args.get(2));
+                self.http_request_with_headers("PUT", &url, Some(&body), &headers)
+            }
+            ("http", "delete") => {
+                let url = args.first().map(|a| a.display()).unwrap_or_default();
+                let headers = extract_headers(args.get(1));
+                self.http_request_with_headers("DELETE", &url, None, &headers)
+            }
+            ("http", "request") | ("net", "request") => {
+                let method = args.first().map(|a| a.display().to_uppercase()).unwrap_or_else(|| "GET".into());
+                let url = args.get(1).map(|a| a.display()).unwrap_or_default();
+                let body = args.get(2).map(|a| a.display());
+                let headers = extract_headers(args.get(3));
+                self.http_request_with_headers(&method, &url, body.as_deref(), &headers)
+            }
+            // Extended env helpers
+            ("env", "require") => {
+                let key = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_env_capability(&key)?;
+                std::env::var(&key)
+                    .map(Value::Text)
+                    .map_err(|_| RuntimeError::err("env_error", format!("Required env var '{key}' is not set")))
+            }
+            // Extended files / fs helpers (all strictly path-scoped!)
+            ("files", "read_lines") | ("fs", "read_lines") => {
+                let path = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_path_capability(Capability::FilesRead, &path)?;
+                let content = std::fs::read_to_string(&path)
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to read '{path}': {e}")))?;
+                Ok(Value::List(content.lines().map(|l| Value::Text(l.to_string())).collect()))
+            }
+            ("files", "read_json") | ("fs", "read_json") => {
+                let path = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_path_capability(Capability::FilesRead, &path)?;
+                let content = std::fs::read_to_string(&path)
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to read '{path}': {e}")))?;
+                self.charge_memory(content.len())?;
+                validate_json_safety(&content)
+                    .map_err(|msg| RuntimeError::err("dos_blocked", msg))?;
+                serde_json::from_str(&content)
+                    .map(Value::Json)
+                    .map_err(|e| RuntimeError::err("json_error", format!("Invalid JSON in '{path}': {e}")))
+            }
+            ("files", "write_json") | ("fs", "write_json") => {
+                let path = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_path_capability(Capability::FilesWrite, &path)?;
+                let val = args.get(1).cloned().unwrap_or(Value::None);
+                let j = crate::stdlib::data_mod::value_to_json(&val);
+                let content = serde_json::to_string_pretty(&j)
+                    .map_err(|e| RuntimeError::err("json_error", e.to_string()))?;
+                safe_atomic_write(std::path::Path::new(&path), content.as_bytes())
+                    .map(|_| Value::Unit)
+                    .map_err(|msg| RuntimeError::err("security_blocked", msg))
+            }
+            ("files", "is_file") | ("fs", "is_file") => {
+                let path = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_path_capability(Capability::FilesRead, &path)?;
+                Ok(Value::Bool(std::path::Path::new(&path).is_file()))
+            }
+            ("files", "is_dir") | ("fs", "is_dir") => {
+                let path = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_path_capability(Capability::FilesRead, &path)?;
+                Ok(Value::Bool(std::path::Path::new(&path).is_dir()))
+            }
+            ("files", "size") | ("fs", "size") => {
+                let path = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_path_capability(Capability::FilesRead, &path)?;
+                let meta = std::fs::metadata(&path)
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to stat '{path}': {e}")))?;
+                Ok(Value::Int(meta.len() as i64))
+            }
+            ("files", "mkdir") | ("fs", "mkdir") => {
+                let path = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_path_capability(Capability::FilesWrite, &path)?;
+                std::fs::create_dir_all(&path)
+                    .map(|_| Value::Unit)
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to mkdir '{path}': {e}")))
+            }
+            ("files", "copy") | ("fs", "copy") => {
+                let src = args.first().map(|a| a.display()).unwrap_or_default();
+                let dst = args.get(1).map(|a| a.display()).unwrap_or_default();
+                self.check_path_capability(Capability::FilesRead, &src)?;
+                self.check_path_capability(Capability::FilesWrite, &dst)?;
+                reject_symlink_target(std::path::Path::new(&dst))
+                    .map_err(|msg| RuntimeError::err("security_blocked", msg))?;
+                std::fs::copy(&src, &dst)
+                    .map(|_| Value::Unit)
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to copy '{src}' -> '{dst}': {e}")))
+            }
+            ("fs", "read") => self.call_module("files", "read", args),
+            ("fs", "exists") => self.call_module("files", "exists", args),
+            ("fs", "list") => self.call_module("files", "list", args),
+            ("fs", "write") => self.call_module("files", "write", args),
+            ("fs", "append") => self.call_module("files", "append", args),
+            ("fs", "delete") => self.call_module("files", "delete", args),
+            _ => {
+                if let Some(val) = crate::stdlib::call_pure_stdlib(ns, field, args)? {
+                    if let Value::Secret(ref raw) = val {
+                        self.secrets.register(raw);
+                    }
+                    if matches!(val, Value::Text(_) | Value::Secret(_) | Value::List(_) | Value::Map(_) | Value::Json(_)) {
+                        self.charge_memory(estimate_value_bytes(&val))?;
+                    }
+                    return Ok(val);
+                }
+                Err(RuntimeError::err(
+                    "undefined",
+                    format!("Unknown function '{ns}.{field}'"),
+                ))
+            }
         }
     }
 
@@ -1279,11 +1584,45 @@ impl Vm {
         initial_url: &str,
         initial_body: Option<&str>,
     ) -> Result<Value, RuntimeError> {
+        self.http_request_with_headers(initial_method, initial_url, initial_body, &[])
+    }
+
+    fn http_request_with_headers(
+        &mut self,
+        initial_method: &str,
+        initial_url: &str,
+        initial_body: Option<&str>,
+        initial_headers: &[(String, String, bool)], // (name, raw_wire_value, is_sensitive)
+    ) -> Result<Value, RuntimeError> {
+        let mut method = validate_http_method(initial_method)
+            .map_err(|msg| RuntimeError::err(classify_security_err(&msg), msg))?;
+        validate_http_headers(initial_headers)
+            .map_err(|msg| RuntimeError::err(classify_security_err(&msg), msg))?;
+        if let Some(b) = initial_body {
+            if b.len() > MAX_HTTP_REQUEST_BYTES {
+                return Err(RuntimeError::err(
+                    "dos_blocked",
+                    format!("HTTP request body exceeds {MAX_HTTP_REQUEST_BYTES}-byte limit"),
+                ));
+            }
+        }
+        let (init_host, init_port) = validate_http_url(initial_url).map_err(|msg| {
+            self.audit("net", Some(initial_url), false, Some(&msg));
+            RuntimeError::err(classify_security_err(&msg), msg)
+        })?;
+        let init_scheme = url_scheme(initial_url);
+        let initial_origin = (init_scheme, init_host, init_port);
         let mut current_url = initial_url.to_string();
-        let mut method = initial_method.to_string();
         let mut body_opt = initial_body.map(|b| b.to_string());
+        let mut headers = initial_headers.to_vec();
 
         for _hop in 0..=MAX_REDIRECTS {
+            if _hop > 0 {
+                validate_http_url(&current_url).map_err(|msg| {
+                    self.audit("net", Some(&current_url), false, Some(&msg));
+                    RuntimeError::err(classify_security_err(&msg), msg)
+                })?;
+            }
             self.check_capability(Capability::Net, Some(&current_url))?;
             let timeout = self
                 .deadline
@@ -1292,27 +1631,61 @@ impl Vm {
             let agent = ureq::AgentBuilder::new()
                 .redirects(0)
                 .timeout(timeout)
+                .resolver(crate::security::HardenedDnsResolver)
                 .build();
 
-            let resp = if method == "POST" {
-                agent
-                    .post(&current_url)
-                    .set("Content-Type", "application/json")
-                    .send_string(body_opt.as_deref().unwrap_or(""))
+            let mut req = agent.request(&method, &current_url);
+            let mut has_ct = false;
+            for (k, v, _) in &headers {
+                if k.eq_ignore_ascii_case("content-type") {
+                    has_ct = true;
+                }
+                req = req.set(k, v);
+            }
+            let resp = if matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
+                if !has_ct {
+                    req = req.set("Content-Type", "application/json");
+                }
+                req.send_string(body_opt.as_deref().unwrap_or(""))
             } else {
-                agent.get(&current_url).call()
+                req.call()
             };
 
             let r = match resp {
                 Ok(r) => r,
                 Err(ureq::Error::Status(_, r)) => r,
-                Err(e) => return Err(RuntimeError::err("network_error", e.to_string())),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let kind = classify_security_err(&msg);
+                    let final_kind = if kind == "security_blocked" {
+                        "network_error"
+                    } else {
+                        kind
+                    };
+                    return Err(RuntimeError::err(final_kind, msg));
+                }
             };
 
             let status = r.status() as i64;
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(loc) = r.header("Location") {
+                    reject_crlf_and_null(loc, "redirect Location")
+                        .map_err(|msg| RuntimeError::err("crlf_blocked", msg))?;
                     let next = resolve_redirect_url(&current_url, loc);
+                    let (next_host, next_port) = validate_http_url(&next).map_err(|msg| {
+                        self.audit("net", Some(&next), false, Some(&msg));
+                        RuntimeError::err(classify_security_err(&msg), msg)
+                    })?;
+                    let next_origin = (url_scheme(&next), next_host, next_port);
+                    // Security: strip Authorization, Cookie, and any Secret-tainted header
+                    // on cross-origin redirect (scheme, host, OR port change, incl. HTTPS->HTTP downgrade)!
+                    if next_origin != initial_origin {
+                        headers.retain(|(k, _, sensitive)| {
+                            !sensitive
+                                && !k.eq_ignore_ascii_case("authorization")
+                                && !k.eq_ignore_ascii_case("cookie")
+                        });
+                    }
                     if status == 303 || ((status == 301 || status == 302) && method == "POST") {
                         method = "GET".to_string();
                         body_opt = None;
@@ -1360,6 +1733,8 @@ impl Vm {
             let body_clone = body.to_vec();
             let env_clone = env_snapshot.clone();
             let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+            let audit_clone = self.audit_log.clone();
+            let secrets_clone = self.secrets.clone();
 
             let (tx, rx) = mpsc::channel();
 
@@ -1377,6 +1752,8 @@ impl Vm {
                         cancel_worker,
                         fuel,
                         deadline,
+                        audit_clone,
+                        secrets_clone,
                     );
                     worker.scopes = vec![env_clone];
                     worker.exec_block(&body_clone)
@@ -1438,7 +1815,7 @@ impl Vm {
 
         Value::Broken {
             kind: last_kind,
-            message: last_msg,
+            message: self.secrets.scrub(&last_msg),
             attempts: max_attempts,
         }
     }
@@ -1463,6 +1840,9 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
             (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a as f64 + b)),
             (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a + b as f64)),
             (Value::Text(a), Value::Text(b)) => Ok(Value::Text(format!("{a}{b}"))),
+            (Value::Secret(a), Value::Text(b)) => Ok(Value::Secret(format!("{a}{b}"))),
+            (Value::Text(a), Value::Secret(b)) => Ok(Value::Secret(format!("{a}{b}"))),
+            (Value::Secret(a), Value::Secret(b)) => Ok(Value::Secret(format!("{a}{b}"))),
             (Value::List(mut a), Value::List(b)) => {
                 a.extend(b);
                 Ok(Value::List(a))
@@ -1667,11 +2047,130 @@ fn call_method(obj: Value, method: &str, args: &[Value]) -> Result<Value, Runtim
                 .map_err(|_| RuntimeError::err("parse_error", format!("Cannot convert '{s}' to Float"))),
             _ => Err(RuntimeError::err("type_error", "Cannot convert to Float")),
         },
+        (Value::Json(v), "get_opt_text") => {
+            let key = args.first().map(|a| a.display()).unwrap_or_default();
+            Ok(v.get(&key).and_then(|x| x.as_str()).map(|s| Value::Text(s.to_string())).unwrap_or(Value::None))
+        }
+        (Value::Json(v), "get_opt_int") => {
+            let key = args.first().map(|a| a.display()).unwrap_or_default();
+            Ok(v.get(&key).and_then(|x| x.as_i64()).map(Value::Int).unwrap_or(Value::None))
+        }
+        (Value::Json(v), "get_opt_float") => {
+            let key = args.first().map(|a| a.display()).unwrap_or_default();
+            Ok(v.get(&key).and_then(|x| x.as_f64()).map(Value::Float).unwrap_or(Value::None))
+        }
+        (Value::Json(v), "get_opt_bool") => {
+            let key = args.first().map(|a| a.display()).unwrap_or_default();
+            Ok(v.get(&key).and_then(|x| x.as_bool()).map(Value::Bool).unwrap_or(Value::None))
+        }
+        (Value::Json(v), "get_list") => {
+            let key = args.first().map(|a| a.display()).unwrap_or_default();
+            let items = v
+                .get(&key)
+                .and_then(|x| x.as_array())
+                .map(|arr| arr.iter().map(crate::stdlib::data_mod::json_to_value).collect())
+                .unwrap_or_default();
+            Ok(Value::List(items))
+        }
+        (Value::Json(v), "keys") => {
+            let mut ks: Vec<Value> = v
+                .as_object()
+                .map(|m| m.keys().cloned().map(Value::Text).collect())
+                .unwrap_or_default();
+            ks.sort_by_key(|x| x.display());
+            Ok(Value::List(ks))
+        }
+        (Value::Text(s), "lines") => Ok(Value::List(s.lines().map(|l| Value::Text(l.to_string())).collect())),
+        (Value::Text(s), "words") => Ok(Value::List(s.split_whitespace().map(|w| Value::Text(w.to_string())).collect())),
+        (Value::Text(s), "chars") => Ok(Value::List(s.chars().map(|c| Value::Text(c.to_string())).collect())),
+        (Value::Text(s), "is_empty") => Ok(Value::Bool(s.is_empty())),
+        (Value::Text(s), "strip_prefix") => {
+            let pfx = args.first().map(|a| a.display()).unwrap_or_default();
+            Ok(Value::Text(s.strip_prefix(&pfx).unwrap_or(&s).to_string()))
+        }
+        (Value::Text(s), "strip_suffix") => {
+            let sfx = args.first().map(|a| a.display()).unwrap_or_default();
+            Ok(Value::Text(s.strip_suffix(&sfx).unwrap_or(&s).to_string()))
+        }
+        (Value::Text(s), "repeat") => {
+            let n = match args.first() {
+                Some(Value::Int(k)) if *k >= 0 && *k <= 10_000 => *k as usize,
+                _ => 0,
+            };
+            let total = s.len().saturating_mul(n);
+            if total > 4 * 1024 * 1024 {
+                return Err(RuntimeError::err(
+                    "dos_blocked",
+                    "String repeat output exceeds 4MB safety limit",
+                ));
+            }
+            Ok(Value::Text(s.repeat(n)))
+        }
+        (Value::Text(s), "index_of") => {
+            let sub = args.first().map(|a| a.display()).unwrap_or_default();
+            Ok(Value::Int(s.find(&sub).map(|i| i as i64).unwrap_or(-1)))
+        }
+        (Value::Text(s), "count") => {
+            let sub = args.first().map(|a| a.display()).unwrap_or_default();
+            Ok(Value::Int(if sub.is_empty() { 0 } else { s.matches(&sub).count() as i64 }))
+        }
+        (Value::List(list), "is_empty") => Ok(Value::Bool(list.is_empty())),
+        (Value::List(list), "first") => Ok(list.first().cloned().unwrap_or(Value::None)),
+        (Value::List(list), "last") => Ok(list.last().cloned().unwrap_or(Value::None)),
+        (Value::List(mut list), "reverse") => {
+            list.reverse();
+            Ok(Value::List(list))
+        }
+        (Value::List(list), "sort") => Ok(Value::List(crate::stdlib::collections_mod::sort_values(&list))),
+        (Value::List(list), "unique") => crate::stdlib::collections_mod::call_collections("unique", &[Value::List(list)]),
+        (Value::List(list), "sum") => crate::stdlib::collections_mod::call_collections("sum", &[Value::List(list)]),
+        (Value::List(list), "slice") => {
+            let start = match args.first() {
+                Some(Value::Int(n)) if *n >= 0 => (*n as usize).min(list.len()),
+                _ => 0,
+            };
+            let end = match args.get(1) {
+                Some(Value::Int(n)) if *n >= 0 => (*n as usize).min(list.len()),
+                _ => list.len(),
+            };
+            if start >= end {
+                Ok(Value::List(Vec::new()))
+            } else {
+                Ok(Value::List(list[start..end].to_vec()))
+            }
+        }
+        (Value::Map(map), "keys") => Ok(Value::List(map.keys().cloned().map(Value::Text).collect())),
+        (Value::Map(map), "values") => Ok(Value::List(map.values().cloned().collect())),
+        (Value::Map(map), "has") => {
+            let key = args.first().map(|a| a.display()).unwrap_or_default();
+            Ok(Value::Bool(map.contains_key(&key)))
+        }
+        (Value::Map(map), "get") => {
+            let key = args.first().map(|a| a.display()).unwrap_or_default();
+            Ok(map.get(&key).cloned().unwrap_or(args.get(1).cloned().unwrap_or(Value::None)))
+        }
+        (Value::Map(map), "is_empty") => Ok(Value::Bool(map.is_empty())),
+        (Value::Secret(inner), "is_empty") => Ok(Value::Bool(inner.is_empty())),
+        (Value::Secret(_), "redacted") => Ok(Value::Text("[REDACTED]".to_string())),
         (other, m) => Err(RuntimeError::err(
             "method_error",
             format!("Value {} has no method '{m}'", other.repr()),
         )),
     }
+}
+
+fn extract_headers(arg: Option<&Value>) -> Vec<(String, String, bool)> {
+    let Some(Value::Map(map)) = arg else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, v) in map {
+        match v {
+            Value::Secret(raw) => out.push((k.clone(), raw.clone(), true)),
+            other => out.push((k.clone(), other.display(), false)),
+        }
+    }
+    out
 }
 
 fn match_pattern(
@@ -1768,4 +2267,43 @@ fn resolve_redirect_url(base: &str, location: &str) -> String {
     let path_part = after_auth.split(['?', '#']).next().unwrap_or("");
     let dir = path_part.rfind('/').map(|i| &path_part[..=i]).unwrap_or("/");
     format!("{scheme}://{authority}{dir}{location}")
+}
+
+fn classify_security_err(msg: &str) -> &'static str {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("control character") || lower.contains("crlf") || lower.contains("null byte") {
+        "crlf_blocked"
+    } else if lower.contains("ssrf")
+        || lower.contains("metadata")
+        || lower.contains("obfuscated")
+        || lower.contains("rebinding")
+        || lower.contains("userinfo")
+        || lower.contains("backslash")
+        || lower.contains("url schemes")
+        || lower.contains("unspecified address")
+        || lower.contains("percent-encoding")
+        || lower.contains("confusable")
+    {
+        "ssrf_blocked"
+    } else if lower.contains("exceeds") || lower.contains("too many") {
+        "dos_blocked"
+    } else {
+        "security_blocked"
+    }
+}
+
+fn estimate_value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Text(s) | Value::Secret(s) => s.len().saturating_add(16),
+        Value::List(items) => 24 + items.iter().map(estimate_value_bytes).sum::<usize>(),
+        Value::Map(map) => 32 + map.iter().map(|(k, v)| k.len() + estimate_value_bytes(v)).sum::<usize>(),
+        Value::Json(j) => j.to_string().len(),
+        _ => 16,
+    }
+}
+
+fn url_scheme(url: &str) -> String {
+    url.split_once("://")
+        .map(|(sch, _)| sch.to_ascii_lowercase())
+        .unwrap_or_default()
 }

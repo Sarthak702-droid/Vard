@@ -1,4 +1,7 @@
+use crate::audit::{self, AuditLogger};
 use crate::build_emit;
+use crate::modules;
+use crate::stdlib;
 use crate::checker;
 use crate::diagnostics::{self, apply_fixes, Diagnostic};
 use crate::formatter;
@@ -36,6 +39,9 @@ pub enum Command {
         /// Unsafe opt-in: allow all capabilities when running a standalone file without vard.toml
         #[arg(long)]
         allow_all: bool,
+        /// Record every runtime capability access & decision to a JSONL audit log
+        #[arg(long)]
+        audit_log: Option<PathBuf>,
     },
     /// Fast static verification of types, capabilities, and manifests
     Check {
@@ -53,6 +59,9 @@ pub enum Command {
         /// Print Stage 4 VIR intermediate representation as JSON
         #[arg(long)]
         emit_vir: bool,
+        /// Unsafe opt-in: allow all capabilities when checking standalone files without vard.toml
+        #[arg(long)]
+        allow_all: bool,
     },
     /// Apply machine-applicable remediation fixes (e.g. missing `needs` clauses)
     Fix {
@@ -61,6 +70,9 @@ pub enum Command {
         /// Show what would change without modifying the file
         #[arg(long)]
         dry_run: bool,
+        /// Unsafe opt-in: allow all capabilities when fixing standalone files without vard.toml
+        #[arg(long)]
+        allow_all: bool,
     },
     /// Format .vd source files using Vard's 4-space style
     Fmt {
@@ -109,6 +121,22 @@ pub enum Command {
         /// Unsafe opt-in: allow all capabilities when building a standalone file without vard.toml
         #[arg(long)]
         allow_all: bool,
+    },
+    /// Compute a static Security Nutrition Label, capability call graph, and secret flow audit
+    Audit {
+        /// .vd file to audit
+        file: PathBuf,
+        /// Emit structured JSON report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Browse built-in standard library modules, capabilities, and function signatures
+    Stdlib {
+        /// Optional module name (e.g. crypto, csv, regex, secret)
+        module: Option<String>,
+        /// Emit structured JSON documentation
+        #[arg(long)]
+        json: bool,
     },
     /// Start the Vard Language Server Protocol endpoint (Phase 3 preview)
     Lsp,
@@ -182,32 +210,51 @@ fn compile_file_with_options(
         None => CapabilityPolicy::from_allow_list(&[])?,
     };
 
-    let mut unit = compile_source(&source, &file, &policy);
+    let (mut program, mut diagnostics) = parser::parse(&source, &file);
+    modules::resolve_local_imports(path, &mut program, &mut diagnostics);
+
+    let check_res = checker::check_with_policy(&program, &file, &source, &policy);
+    diagnostics.extend(check_res.diagnostics);
+
+    let mut unit = CompiledUnit {
+        file: file.clone(),
+        source,
+        vir: None,
+        program,
+        diagnostics,
+        policy: policy.clone(),
+    };
+
     if let Some((manifest_path, manifest)) = &found_manifest {
         if check_lockfile {
             let lock_diags = verify_lockfile_diagnostics(manifest_path, manifest);
             if !lock_diags.is_empty() {
                 unit.diagnostics.extend(lock_diags);
-                unit.vir = None;
             }
         }
         for item in &unit.program.items {
             if let crate::ast::Item::Import { module, span } = item {
-                if !module.contains('/') && !module.ends_with(".vd") {
+                if !stdlib::is_stdlib_module(module)
+                    && !module.contains('/')
+                    && !module.contains('\\')
+                    && !module.ends_with(".vd")
+                {
                     if manifest.dependency_policy(module)?.is_none() {
                         unit.diagnostics.push(Diagnostic::error(
                             "E0402",
                             format!("Undeclared dependency import '{module}'"),
                             &unit.file,
                             *span,
-                            format!("Module '{module}' is not declared under [dependencies] in vard.toml."),
+                            format!("Module '{module}' is not a stdlib module and is not declared under [dependencies] in vard.toml."),
                             format!("Add `{module} = {{ version = \"0.1.0\", allow = [] }}` via `vard add {module}`."),
                         ));
-                        unit.vir = None;
                     }
                 }
             }
         }
+    }
+    if !unit.diagnostics.iter().any(|d| d.is_error()) {
+        unit.vir = Some(vir::lower(&unit.program));
     }
     Ok(unit)
 }
@@ -243,15 +290,16 @@ pub fn execute(cli: Cli) -> i32 {
                 1
             }
         },
-        Command::Run { file, allow_all } => cmd_run(&file, allow_all),
+        Command::Run { file, allow_all, audit_log } => cmd_run(&file, allow_all, audit_log.as_deref()),
         Command::Check {
             path,
             json,
             emit_tokens,
             emit_ast,
             emit_vir,
-        } => cmd_check(&path, json, emit_tokens, emit_ast, emit_vir),
-        Command::Fix { file, dry_run } => cmd_fix(&file, dry_run),
+            allow_all,
+        } => cmd_check(&path, json, emit_tokens, emit_ast, emit_vir, allow_all),
+        Command::Fix { file, dry_run, allow_all } => cmd_fix(&file, dry_run, allow_all),
         Command::Fmt { path, check } => cmd_fmt(&path, check),
         Command::Test { path, allow_all } => cmd_test(&path, allow_all),
         Command::Add {
@@ -278,12 +326,14 @@ pub fn execute(cli: Cli) -> i32 {
             }
         }
         Command::Build { file, out, target, allow_all } => cmd_build(&file, out.as_deref(), target, allow_all),
+        Command::Audit { file, json } => cmd_audit(&file, json),
+        Command::Stdlib { module, json } => cmd_stdlib(module.as_deref(), json),
         Command::Lsp => crate::lsp::run_stdio_server(),
         Command::Upgrade => cmd_upgrade(),
     }
 }
 
-fn cmd_run(file: &Path, allow_all: bool) -> i32 {
+fn cmd_run(file: &Path, allow_all: bool, audit_log_path: Option<&Path>) -> i32 {
     let unit = match compile_file_with_options(file, allow_all, true) {
         Ok(u) => u,
         Err(e) => {
@@ -304,12 +354,56 @@ fn cmd_run(file: &Path, allow_all: bool) -> i32 {
         return 1;
     };
 
-    match runtime::run(&vir_prog, &unit.policy) {
+    let logger = match audit_log_path {
+        Some(p) => match AuditLogger::open(p) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        },
+        None => None,
+    };
+
+    match runtime::run_with_audit(&vir_prog, &unit.policy, logger) {
         Ok(_) => 0,
         Err(err) => {
             eprintln!("runtime error [{}]: {}", err.kind(), err.message());
             1
         }
+    }
+}
+
+fn cmd_audit(file: &Path, json: bool) -> i32 {
+    let unit = match compile_file_with_options(file, true, false) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let manifest = Manifest::find_upward(file).ok().flatten().map(|(_, m)| m);
+    let report = audit::analyze_program(&unit.file, &unit.program, &unit.policy, manifest.as_ref());
+    println!("{}", audit::render_report(&report, json));
+    0
+}
+
+fn cmd_stdlib(module: Option<&str>, json: bool) -> i32 {
+    match module {
+        None => {
+            print!("{}", stdlib::render_stdlib_list(json));
+            0
+        }
+        Some(name) => match stdlib::render_stdlib_module(name, json) {
+            Ok(text) => {
+                print!("{text}");
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        },
     }
 }
 
@@ -319,6 +413,7 @@ fn cmd_check(
     emit_tokens: bool,
     emit_ast: bool,
     emit_vir: bool,
+    allow_all: bool,
 ) -> i32 {
     let files = match collect_vd_files(path) {
         Ok(f) => f,
@@ -356,7 +451,7 @@ fn cmd_check(
         }
     }
     for file in files {
-        let unit = match compile_file_with_options(&file, true, false) {
+        let unit = match compile_file_with_options(&file, allow_all, false) {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -396,8 +491,8 @@ fn cmd_check(
     if had_error { 1 } else { 0 }
 }
 
-fn cmd_fix(file: &Path, dry_run: bool) -> i32 {
-    let unit = match compile_file_with_options(file, true, false) {
+fn cmd_fix(file: &Path, dry_run: bool, allow_all: bool) -> i32 {
+    let unit = match compile_file_with_options(file, allow_all, true) {
         Ok(u) => u,
         Err(e) => {
             eprintln!("error: {e}");

@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod audit;
 pub mod build_emit;
 pub mod checker;
 pub mod cli;
@@ -8,8 +9,11 @@ pub mod lexer;
 pub mod lockfile;
 pub mod lsp;
 pub mod manifest;
+pub mod modules;
 pub mod parser;
 pub mod runtime;
 pub mod scaffold;
+pub mod security;
+pub mod stdlib;
 pub mod vir;
 pub mod wasi_bridge;

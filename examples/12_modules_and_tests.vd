@@ -1,0 +1,24 @@
+import "./helpers/pricing.vd"
+import std.assert
+import std.collections
+
+fn main():
+    cart = [
+        LineItem(name: "Keyboard", price: 120.0, qty: 2),
+        LineItem(name: "Cable", price: 15.0, qty: 3),
+    ]
+    var total = 0.0
+    for item in cart:
+        total += subtotal(item)
+
+    discounted = apply_discount(total, 10.0)
+    assert.approx(total, 285.0)
+    assert.approx(discounted, 256.5)
+
+    # Isolated fault-domain test using assert.is_broken
+    safe_job = cell allow []:
+        sys.panic("boom inside plugin")
+    assert.is_broken(safe_job)
+
+    terminal.print("Cart total: {total}, after 10% off: {discounted}")
+    terminal.print("All module imports & assertions passed!")

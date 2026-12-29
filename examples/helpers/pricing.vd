@@ -1,0 +1,10 @@
+record LineItem:
+    name: Text
+    price: Float
+    qty: Int
+
+fn subtotal(item: LineItem) -> Float:
+    item.price * item.qty
+
+fn apply_discount(amount: Float, pct: Float) -> Float:
+    amount * (1.0 - pct / 100.0)

@@ -7,107 +7,62 @@
 1. Indentation-based scoping: blocks start with `:` followed by 4-space indentation. No braces `{}` or semicolons `;`.
 2. Immutable by default: `name = "Vard"`. Opt in to mutation with `var retries = 0`.
 3. Plain English keywords: `and`, `or`, `not`, `in`, `is`, `when`, `needs`, `allow`, `cell`.
-4. Static types: `Text`, `Int`, `Float`, `Bool`, `List`, `Map`, `List[T]`, `Map[K, V]`, `Result[T, CellError]`, `Unit`.
+4. Static types: `Text`, `Int`, `Float`, `Bool`, `Secret`, `List`, `Map`, `List[T]`, `Map[K, V]`, `Result[T, CellError]`, `Unit`.
 5. No null: optional values use `T?` with `none` and fallback via `or` (`user.email or "fallback"`).
 6. Algebraic choices & exhaustive `when` matching replace try/catch.
 7. String interpolation uses `{expr}` inside double quotes: `"Hi {user} (#{id})"`. Escape literal braces with `\{` and `\}`.
 8. Comments start with `#`.
+9. Imports: `import std.crypto` (or `import crypto`) for built-in stdlib; `import "./helpers.vd"` for local modules (cycle-checked, `..` traversal blocked).
 
-## Capabilities (Zero Ambient Authority)
-Only 4 core capabilities exist in v0.1:
-- `net` — `net.get(url)`, `net.post(url, body)` (host-scopable in `vard.toml`: `net:api.stripe.com`)
-- `files.read` — `files.read(path)`, `files.exists(path)`, `files.list(path)` (dir-scopable in `vard.toml`: `files.read:./data`)
-- `files.write` — `files.write(path, content)`, `files.append(path, content)`, `files.delete(path)` (dir-scopable in `vard.toml`: `files.write:./out`)
-- `env` — `env.get(key)`, `env.has(key)`, `env.keys()`
+## Killer Security Features
+1. **Zero Ambient Authority (Capabilities):**
+   - `net` — `net.get(url)`, `net.post(url, body)`, `http.get(url, headers)`, `http.post/put/delete/request` (host-scopable: `net:api.stripe.com`, redirect SSRF-safe)
+   - `files.read` — `files.read`, `read_lines`, `read_json`, `exists`, `is_file`, `is_dir`, `size`, `list` (dir-scopable: `files.read:./data`; aliased as `fs`)
+   - `files.write` — `files.write`, `write_json`, `append`, `delete`, `mkdir`, `copy` (dir-scopable: `files.write:./out`)
+   - `env` — `env.get(key)`, `env.get_secret(key)`, `env.require(key)`, `env.has(key)`, `env.keys()`
+2. **Zero-Leak Taint-Tracked `Secret` Type:**
+   - `secret.from_env("API_KEY")` (needs `env`), `secret.wrap(val)`, `secret.bearer(s)`, `secret.prefix(pfx, s)`, `secret.is_secret(v)`, `secret.reveal(s)` (flagged by `vard audit`).
+   - Always renders as `[REDACTED]` in `print`, interpolation, `json.stringify`, and `log.*`.
+   - Concatenating `Text + Secret` or `Secret + Text` stays `Secret` (taint propagation).
+   - `http.*` unwraps `Secret` headers **only on the wire** to allowed origins and **automatically strips sensitive headers on cross-origin redirects**.
+3. **Fault-Isolated Cells:** `cell allow [net], timeout 2s, retry 2, fuel 10000: ...` returns `Ok(val)` or `Broken(err)` with panic containment and zero shared mutable state.
+4. **Static Audit & Runtime Permission Log:**
+   - `vard audit <file> [--json]` — Security Nutrition Label, transitive capability call graph, cells, secret sources/reveals, and least-privilege hints.
+   - `vard run --audit-log audit.jsonl <file>` — Records every runtime capability check & decision as JSONL.
 
-Pure host helpers (no capability required):
-- `terminal.print(...)`, `terminal.eprint(...)`, `print(...)`
-- `len(x)`, `text(x)`, `int(x)`, `float(x)`, `range(n)`, `range(a, b)`
-- `json.parse(s)` -> `Json` with `.get_int(k)`, `.get_float(k)`, `.get_text(k)`, `.get_bool(k)`, `.has(k)`
-- `math.abs(x)`, `math.floor(x)`, `math.ceil(x)`, `math.sqrt(x)`, `math.min(a, b)`, `math.max(a, b)`
-- `sys.panic(msg)`, `sys.sleep(ms)` (for testing Cell fault isolation & timeouts)
+## Built-in Standard Library (Zero External Dependencies)
+Run `vard stdlib` or `vard stdlib <module> [--json]` to inspect all signatures.
+- **Pure modules (no capability required):** `crypto` (FIPS 180-4 SHA-256, HMAC-SHA256, `constant_eq`, CSPRNG `token`, `uuid`, hex), `base64`, `regex` (linear-time **ReDoS-proof Thompson NFA**), `csv`, `json` (`parse`, `stringify`, `pretty`, `valid`, `get_path`, `keys`, `to_value`), `toml`, `url`, `path`, `text`, `collections` (`counter`, `unique`, `sort`, `reverse`, `zip`, `chunk`, `flatten`, `group_by_key`, `enumerate`, `sum`, `avg`, `median`, `merge`, `take`, `drop`, `range_step`), `time` (exact UTC ISO-8601), `math` (trig, `pow`, `log`, `gcd`, `lcm`, `clamp`, `mean`, `median`, `std_dev`, `pi`, `e`), `rand`, `uuid`, `log` (structured JSON with auto-redaction), `assert` (`ok`, `is_false`, `eq`, `neq`, `contains`, `approx`, `is_ok`, `is_broken`, `fail`), `secret` (except `from_env`).
+- **Capability-gated modules:** `http` / `net` (`net`), `files` / `fs` (`files.read` / `files.write`), `env` (`env`).
+
+Pure host helpers: `terminal.print(...)`, `terminal.eprint(...)`, `print(...)`, `len(x)`, `text(x)`, `int(x)`, `float(x)`, `range(n)`, `range(a, b)`, `sys.panic(msg)`, `sys.sleep(ms)`.
 
 `Response` properties: `.status` (`Int`), `.body` / `.text` (`Text`), `.ok` (`Bool`), `.json` (`Json`).
 `CellError` properties: `.kind` (`Text`), `.message` (`Text`), `.attempts` (`Int`).
-String/List/Map methods: `.len()`, `.upper()`, `.lower()`, `.trim()`, `.split(sep)`, `.contains(x)`, `.starts_with(s)`, `.ends_with(s)`, `.replace(a, b)`, `.join(sep)`, `.to_text()`, `.to_int()`, `.to_float()`.
+Methods: `.len()`, `.upper()`, `.lower()`, `.trim()`, `.split(sep)`, `.lines()`, `.words()`, `.chars()`, `.contains(x)`, `.starts_with(s)`, `.ends_with(s)`, `.strip_prefix(p)`, `.strip_suffix(p)`, `.replace(a, b)`, `.repeat(n)`, `.index_of(s)`, `.count(s)`, `.join(sep)`, `.first()`, `.last()`, `.reverse()`, `.sort()`, `.unique()`, `.sum()`, `.slice(a, b)`, `.keys()`, `.values()`, `.has(k)`, `.get(k, fallback)`, `.is_empty()`, `.redacted()`, `.to_text()`, `.to_int()`, `.to_float()`.
 
-## Syntax Examples
-
-### Variables, Collections, Functions
+## Syntax Example
 ```vd
-title = "Production Gateway"
-var active_connections = 0
-endpoints = ["/v1/health", "/v1/charge", "/v1/telemetry"]
+import std.secret
+import std.http
+import std.crypto
+import std.log
+import std.assert
 
-fn greet(user: Text, formal: Bool = false) -> Text:
-    if formal:
-        return "Welcome, {user}."
-    "Hi {user}"
-```
-
-### Records and Algebraic Choices
-```vd
-record User:
-    id: Int
-    username: Text
-    email: Text?
-
-choice PaymentStatus:
-    Pending
-    Paid(receipt_id: Text)
-    Failed(reason: Text)
-```
-
-### Pattern Matching and Option Fallbacks
-```vd
-contact_email = user.email or "unassigned@internal.corp"
-
-fn process_payment(status: PaymentStatus) -> Text:
-    when status:
-        Pending: "Transaction awaiting authorization"
-        Paid(receipt_id): "Payment finalized with receipt #{receipt_id}"
-        Failed(reason): "Transaction rejected: {reason}"
-```
-
-### Compile-Time Capabilities & Fault-Isolated Cells
-```vd
-fn calculate_fee(base_amount: Float, rate: Float) -> Float:
-    base_amount * rate
-
-fn fetch_exchange_rate(currency: Text) -> Float needs net:
-    response = net.get("https://api.exchange.internal/v1/{currency}")
-    response.json.get_float("rate")
-
-fn main():
-    rate_task = cell allow [net], timeout 2s, retry 2:
-        fetch_exchange_rate("EUR")
-
-    when rate_task:
-        Ok(rate):
-            terminal.print("Current rate: {rate}")
-        Broken(err):
-            terminal.print("Worker failed safely: {err.message}.")
-```
-
-## Security Manifest (`vard.toml`)
-```toml
-[package]
-name = "payment_gateway"
-version = "0.1.0"
-vard_version = "0.1.0"
-
-[capabilities]
-allow = ["net:api.stripe.com"]
-
-[dependencies]
-date_kit = { version = "1.2.0", allow = [] }
-stripe_sdk = { version = "3.4.1", allow = ["net:api.stripe.com"] }
+fn fetch_profile() -> Text needs [net, env]:
+    token = secret.from_env("API_TOKEN") or secret.wrap("dev-token")
+    hdrs = {"Authorization": secret.bearer(token)}
+    log.info("calling api", {"auth": hdrs["Authorization"]}) # logged as [REDACTED]
+    res = http.get("https://api.example.com/me", hdrs)
+    res.text
 ```
 
 ## CLI Workflow
 - `vard new <name>` — scaffold project
-- `vard run <file>` — check + execute
+- `vard run <file> [--allow-all] [--audit-log audit.jsonl]` — check + execute
 - `vard check <path> [--json] [--emit-tokens] [--emit-ast] [--emit-vir]` — verify
+- `vard audit <file> [--json]` — Security Nutrition Label, call graph & secret flow audit
+- `vard stdlib [module] [--json]` — browse standard library docs
 - `vard fix <file>` — auto-apply remediation fixes (e.g. insert `needs <cap>`)
 - `vard fmt <path> [--check]` — format to 4-space style
 - `vard test [path]` — execute `.vd` test suite
@@ -118,10 +73,22 @@ stripe_sdk = { version = "3.4.1", allow = ["net:api.stripe.com"] }
 JSON-lines format:
 `{"status":"error","code":"E0401","message":"...","location":{"file":"main.vd","line":14,"col":12},"context":"...","remediation":"..."}`
 
-- `E0101`–`E0105`: Lexer errors (indentation, unterminated string, invalid char/interp/number)
-- `E0201`–`E0205`: Parser errors (unexpected token, missing block indent, invalid pattern/decl/cell)
-- `E0301`–`E0308`: Type & semantic errors (type mismatch, undefined symbol, immutable reassign, non-exhaustive `when`, arity, unknown field, return mismatch, duplicate decl)
-- `E0401`: Undeclared capability access (add `needs <cap>` or wrap in `cell allow [<cap>]:`)
-- `E0402`: Capability denied by `vard.toml`
-- `E0403`: Network host denied by scoped `net:<host>` rule
+- `E0101`–`E0105`: Lexer errors
+- `E0201`–`E0205`: Parser errors
+- `E0301`–`E0308`: Type & semantic errors
+- `E0401`: Undeclared capability access (`needs <cap>` or `cell allow [<cap>]:`)
+- `E0402`: Capability or undeclared dependency denied by `vard.toml`
+- `E0403`: Network host or import path traversal denied
+- `E0404`: Circular module import detected
 - `E0405`: Capability not granted to enclosing `cell allow [...]`
+- `E0501`: Lockfile capability drift detected
+
+## Hardened Runtime Defenses
+- `[capabilities] deny = [...]` always overrides `allow`; supports `net:<host>`, `files.read:<dir>`, `files.write:<dir>`, `env:<KEY>` / `env:<PREFIX>*`.
+- `src/security.rs` blocks obfuscated IPs, cloud metadata, IPv4-mapped IPv6, userinfo `@`, backslash `\`, non-http schemes, DNS rebinding, CRLF injection, unsafe HTTP methods, null bytes, Unicode confusable separators, symlink write/delete/append targets, and non-atomic writes (`safe_atomic_write`).
+- Redirect credential stripping checks full `(scheme, host, port)` origin.
+- `SecretVault` scrubs raw, Base64, Base64-URL, Hex, and URL-encoded secrets from stdout/stderr, logs, and `cell` errors; `base64`/`hex` stdlib ops propagate `Secret` taint.
+- Anti-bomb caps: parser depth 128 (`E0201`), JSON/TOML depth 64 / 4 MB (`dos_blocked`), `.repeat()` 4 MB (`dos_blocked`), `cell` memory budget on `+`/concat/repeat/read (`memory_limit`).
+- `HardenedDnsResolver` implements `ureq::Resolver` for connect-time DNS IP-pinning against TOCTOU rebinding.
+- `vard audit <file> [--json]` reports `ssrf_warnings` (`[SSRF]`, `[TRANSPORT]`, `[DYNAMIC_URL]`), `policy_warnings`, and `manifest_deny`.
+- `fuzz/` holds `cargo-fuzz` targets for parser, JSON/TOML, URL/SSRF, regex, and manifest parsing (plus deterministic `red_team_deterministic_fuzz_smoke` in `tests/red_team_security.rs`).
