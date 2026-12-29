@@ -292,3 +292,93 @@ fn p2_11_lsp_code_action_and_incremental_sync() {
     assert!(text.contains("quickfix"), "missing quickfix: {text}");
     assert!(text.contains("needs net"), "missing needs net edit: {text}");
 }
+
+#[test]
+fn p0_17_malformed_manifest_and_omitted_capabilities_fail_closed() {
+    use vard::manifest::Manifest;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let child_dir = tmp.path().join("sub");
+    std::fs::create_dir_all(&child_dir).unwrap();
+
+    // Parent has a valid permissive manifest, child has a corrupt manifest.
+    std::fs::write(
+        tmp.path().join("vard.toml"),
+        "[package]\nname = \"parent\"\nversion = \"0.1.0\"\n[capabilities]\nallow = [\"net\"]\n",
+    )
+    .unwrap();
+    std::fs::write(child_dir.join("vard.toml"), "this is = [not valid toml").unwrap();
+    let main_vd = child_dir.join("main.vd");
+    std::fs::write(&main_vd, "fn main():\n    terminal.print(\"hi\")\n").unwrap();
+
+    // find_upward must hard-fail rather than falling back to parent manifest or None.
+    assert!(Manifest::find_upward(&main_vd).is_err());
+
+    let out = Command::new(vard_bin())
+        .args(["run", main_vd.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "vard run must fail on corrupt vard.toml");
+
+    // Omitted [capabilities] must default to deny-by-default.
+    let parsed = Manifest::parse("[package]\nname = \"bare\"\nversion = \"0.1.0\"\n").unwrap();
+    let policy = parsed.policy().unwrap();
+    assert!(!policy.permits(vard::ast::Capability::Net));
+    assert!(!policy.permits(vard::ast::Capability::FilesRead));
+    assert!(!policy.permits(vard::ast::Capability::FilesWrite));
+    assert!(!policy.permits(vard::ast::Capability::Env));
+}
+
+#[test]
+fn p0_17_standalone_run_denies_by_default_and_lockfile_checked_in_run_test_build() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Standalone .vd with no vard.toml requesting env access
+    let standalone = tmp.path().join("standalone.vd");
+    std::fs::write(
+        &standalone,
+        "fn get_home() -> Text? needs env:\n    env.get(\"HOME\")\nfn main() needs env:\n    terminal.print(get_home())\n",
+    )
+    .unwrap();
+    let denied = Command::new(vard_bin())
+        .args(["run", standalone.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success(), "standalone run must deny capabilities by default");
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("E0402"));
+
+    let allowed = Command::new(vard_bin())
+        .args(["run", "--allow-all", standalone.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        allowed.status.success(),
+        "standalone run --allow-all should succeed: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+
+    // Lockfile drift must be rejected by run, test, and build (not only check)
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let manifest_v1 = "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[capabilities]\nallow = []\n[dependencies]\nhelper = { version = \"1.0.0\", allow = [] }\n";
+    let m1 = vard::manifest::Manifest::parse(manifest_v1).unwrap();
+    let lock = vard::lockfile::Lockfile::from_manifest(&m1);
+    lock.write_to(&proj.join("vard.lock")).unwrap();
+
+    // Drift: escalate helper capabilities in vard.toml
+    let manifest_v2 = "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[capabilities]\nallow = []\n[dependencies]\nhelper = { version = \"1.0.0\", allow = [\"net\"] }\n";
+    std::fs::write(proj.join("vard.toml"), manifest_v2).unwrap();
+    let app = proj.join("main.vd");
+    std::fs::write(&app, "fn main():\n    terminal.print(\"ok\")\n").unwrap();
+
+    for args in [
+        vec!["run", app.to_str().unwrap()],
+        vec!["test", app.to_str().unwrap()],
+        vec!["build", app.to_str().unwrap()],
+    ] {
+        let out = Command::new(vard_bin()).args(&args).output().unwrap();
+        assert!(!out.status.success(), "{args:?} must reject lockfile drift");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("E0501"), "{args:?} expected E0501, got: {stderr}");
+    }
+}
