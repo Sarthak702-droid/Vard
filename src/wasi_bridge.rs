@@ -70,17 +70,17 @@ pub fn arbitrate_wit_import(req: &WitImportRequest, policy: &CapabilityPolicy) -
                     return ArbiterDecision::Deny {
                         code: "E0403".to_string(),
                         reason: format!(
-                            "Module '{}' supplied invalid target URL '{url}'",
+                            "Module '{}' provided invalid or unsupported URL '{url}'",
                             req.module_name
                         ),
                     };
                 }
             }
-        } else if policy.net_host_restricted {
+        } else if policy.is_net_host_restricted() {
             return ArbiterDecision::Deny {
                 code: "E0403".to_string(),
                 reason: format!(
-                    "Module '{}' must supply target_url under scoped net policy",
+                    "Module '{}' must supply target_url under host-restricted net policy",
                     req.module_name
                 ),
             };

@@ -441,6 +441,120 @@ fn p0_16_enforces_cell_nesting_depth_limit() {
 }
 
 #[test]
+fn p0_18_rejects_malformed_urls_and_wildcard_rules() {
+    use vard::manifest::extract_url_host;
+    use vard::wasi_bridge::{arbitrate_wit_import, ArbiterDecision, WitImportRequest};
+
+    // Malformed net: rules must be rejected
+    for bad in ["net:", "net:*.", "net:*..example.com", "net:a.*.b", "net:api.com/path", "net:api.com:443", "net:api.com foo", "net:foo\\bar"] {
+        assert!(
+            CapabilityPolicy::from_allow_list(&[bad.to_string()]).is_err(),
+            "expected invalid net rule to be rejected: {bad}"
+        );
+    }
+
+    // Trailing dot normalization & strict subdomain wildcard matching
+    let p = CapabilityPolicy::from_allow_list(&["net:*.example.com.".to_string()]).unwrap();
+    assert!(p.permits_host("api.example.com"));
+    assert!(p.permits_host("api.example.com."));
+    assert!(!p.permits_host("example.com"));
+    assert!(!p.permits_host("evil-example.com"));
+
+    // Malformed, backslash, userinfo, and non-http/https URLs fail closed
+    for bad_url in [
+        "https://allowed.com\\@evil.com/path",
+        "https://allowed.com@evil.com/path",
+        "ftp://allowed.com/file",
+        "javascript:alert(1)",
+        "not a url",
+        "http://",
+        "https://allowed.com/\r\nInjected: 1",
+    ] {
+        assert_eq!(extract_url_host(bad_url), None, "should reject URL: {bad_url}");
+        let decision = arbitrate_wit_import(
+            &WitImportRequest {
+                module_name: "m".into(),
+                interface: "wasi:http/outgoing-handler".into(),
+                operation: "handle".into(),
+                target_url: Some(bad_url.into()),
+                target_path: None,
+            },
+            &p,
+        );
+        assert!(
+            matches!(decision, ArbiterDecision::Deny { ref code, .. } if code == "E0403"),
+            "WASI arbiter should deny {bad_url}, got {decision:?}"
+        );
+    }
+
+    // Missing target_url under host-restricted policy must also deny
+    let missing_url = arbitrate_wit_import(
+        &WitImportRequest {
+            module_name: "m".into(),
+            interface: "wasi:http/outgoing-handler".into(),
+            operation: "handle".into(),
+            target_url: None,
+            target_path: None,
+        },
+        &p,
+    );
+    assert!(matches!(missing_url, ArbiterDecision::Deny { ref code, .. } if code == "E0403"));
+}
+
+#[test]
+fn p0_18_blocks_uppercase_scheme_redirect_ssrf() {
+    let secret = TcpListener::bind("127.0.0.1:0").unwrap();
+    let secret_port = secret.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = secret.accept() {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET";
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let redir = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redir_port = redir.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = redir.accept() {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: HTTP://localhost:{secret_port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    // Only 127.0.0.1 allowed; dial it directly to avoid Windows IPv6 localhost timeout.
+    // Uppercase HTTP:// redirect to localhost must be blocked.
+    let policy = CapabilityPolicy::from_allow_list(&["net:127.0.0.1".to_string()]).unwrap();
+    let src = format!(
+        r#"
+fn fetch() -> Text needs net:
+    net.get("http://127.0.0.1:{redir_port}/start").text
+fn main():
+    t = cell allow [net], timeout 5s:
+        fetch()
+    when t:
+        Ok(v):
+            terminal.print("LEAKED={{v}}")
+        Broken(e):
+            terminal.print("BLOCKED={{e.kind}}")
+"#
+    );
+    let unit = compile_source(&src, "upper_redir.vd", &policy);
+    assert!(unit.diagnostics.is_empty(), "diags: {:?}", unit.diagnostics);
+    let out = runtime::run_captured(unit.vir.as_ref().unwrap(), &policy).unwrap();
+    assert!(
+        out.stdout.contains("BLOCKED=host_denied"),
+        "expected host_denied on uppercase redirect, got: {}",
+        out.stdout
+    );
+}
+
+#[test]
 fn p1_25_runtime_and_checker_soundness_fixes() {
     // 1. Exact Int vs Float comparison above 2^53
     let eq_src = r#"

@@ -1,5 +1,5 @@
 use crate::ast::{AssignOp, BinaryOp, Capability, PatternKind, UnaryOp};
-use crate::manifest::{extract_url_host, CapabilityPolicy};
+use crate::manifest::{extract_url_host, is_restricted_ip, parse_http_url, CapabilityPolicy};
 use crate::vir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -512,14 +512,23 @@ impl Vm {
         }
         if cap == Capability::Net {
             if let Some(u) = url {
-                if let Some(host) = extract_url_host(u) {
-                    if !self.policy.permits_host(&host) {
-                        return Err(RuntimeError::err(
-                            "host_denied",
-                            format!("Network host '{host}' denied by vard.toml policy"),
-                        ));
-                    }
+                let Some(host) = extract_url_host(u) else {
+                    return Err(RuntimeError::err(
+                        "host_denied",
+                        format!("Invalid or unsupported network URL '{u}'"),
+                    ));
+                };
+                if !self.policy.permits_host(&host) {
+                    return Err(RuntimeError::err(
+                        "host_denied",
+                        format!("Network host '{host}' denied by vard.toml policy"),
+                    ));
                 }
+            } else if self.policy.is_net_host_restricted() {
+                return Err(RuntimeError::err(
+                    "host_denied",
+                    "Missing URL for host-restricted network policy",
+                ));
             }
         }
         Ok(())
@@ -1375,6 +1384,28 @@ impl Vm {
 
         for _hop in 0..=MAX_REDIRECTS {
             self.check_capability(Capability::Net, Some(&current_url))?;
+            let parsed_url = parse_http_url(&current_url)
+                .map_err(|e| RuntimeError::err("host_denied", e))?;
+            let host = extract_url_host(&current_url).ok_or_else(|| {
+                RuntimeError::err("host_denied", format!("Invalid URL host in '{current_url}'"))
+            })?;
+            if self.policy.is_net_host_restricted() && !self.policy.allows_explicit_local_host(&host) {
+                if let Some(port) = parsed_url.port_or_known_default() {
+                    if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port)) {
+                        for addr in addrs {
+                            if is_restricted_ip(addr.ip()) {
+                                return Err(RuntimeError::err(
+                                    "host_denied",
+                                    format!(
+                                        "Network host '{host}' resolved to restricted IP '{}'",
+                                        addr.ip()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             let timeout = self
                 .deadline
                 .map(|dl| dl.saturating_duration_since(Instant::now()))
@@ -1402,7 +1433,7 @@ impl Vm {
             let status = r.status() as i64;
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(loc) = r.header("Location") {
-                    let next = resolve_redirect_url(&current_url, loc);
+                    let next = resolve_redirect_url(&current_url, loc)?;
                     if status == 303 || ((status == 301 || status == 302) && method == "POST") {
                         method = "GET".to_string();
                         body_opt = None;
@@ -1894,20 +1925,19 @@ fn read_bounded_body(resp: ureq::Response, max_bytes: usize) -> Result<String, R
         .map_err(|e| RuntimeError::err("network_error", format!("Invalid UTF-8 response: {e}")))
 }
 
-fn resolve_redirect_url(base: &str, location: &str) -> String {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        return location.to_string();
+fn resolve_redirect_url(base: &str, location: &str) -> Result<String, RuntimeError> {
+    if location.contains('\\') || location.chars().any(|c| c.is_control()) {
+        return Err(RuntimeError::err(
+            "host_denied",
+            format!("Invalid redirect URL '{location}'"),
+        ));
     }
-    let (scheme, rest) = base.split_once("://").unwrap_or(("http", base));
-    if location.starts_with("//") {
-        return format!("{scheme}:{location}");
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    if location.starts_with('/') {
-        return format!("{scheme}://{authority}{location}");
-    }
-    let after_auth = &rest[authority.len()..];
-    let path_part = after_auth.split(['?', '#']).next().unwrap_or("");
-    let dir = path_part.rfind('/').map(|i| &path_part[..=i]).unwrap_or("/");
-    format!("{scheme}://{authority}{dir}{location}")
+    let base_url = parse_http_url(base)
+        .map_err(|e| RuntimeError::err("host_denied", e))?;
+    let joined = base_url
+        .join(location)
+        .map_err(|e| RuntimeError::err("host_denied", format!("Invalid redirect '{location}': {e}")))?;
+    let joined_str = joined.to_string();
+    parse_http_url(&joined_str).map_err(|e| RuntimeError::err("host_denied", e))?;
+    Ok(joined_str)
 }

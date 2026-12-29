@@ -85,11 +85,9 @@ impl CapabilityPolicy {
         for rule in rules {
             let trimmed = rule.trim();
             if let Some(host) = trimmed.strip_prefix("net:") {
-                if host.is_empty() {
-                    return Err("Empty host in 'net:' capability rule".to_string());
-                }
+                let normalized = validate_net_host_rule(host)?;
                 allowed_caps.insert(Capability::Net);
-                allowed_net_hosts.insert(host.to_lowercase());
+                allowed_net_hosts.insert(normalized);
                 net_host_restricted = true;
             } else if let Some(dir) = trimmed.strip_prefix("files.read:") {
                 if dir.is_empty() {
@@ -132,6 +130,21 @@ impl CapabilityPolicy {
         }
     }
 
+    pub fn is_net_host_restricted(&self) -> bool {
+        self.net_host_restricted && !self.allowed_net_hosts.contains("*")
+    }
+
+    pub fn allows_explicit_local_host(&self, host: &str) -> bool {
+        let target = normalize_host(host);
+        if target == "localhost" {
+            return !self.net_host_restricted || self.allowed_net_hosts.contains("localhost");
+        }
+        if target.parse::<std::net::IpAddr>().is_ok() {
+            return !self.net_host_restricted || self.allowed_net_hosts.contains(&target);
+        }
+        false
+    }
+
     pub fn permits_host(&self, host: &str) -> bool {
         if !self.permits(Capability::Net) {
             return false;
@@ -139,11 +152,25 @@ impl CapabilityPolicy {
         if !self.net_host_restricted {
             return true;
         }
-        let target = host.to_lowercase();
+        let target = normalize_host(host);
+        if target.is_empty()
+            || target.chars().any(|c| c.is_control() || c.is_whitespace())
+            || target.contains(['/', '\\', '@', '?', '#'])
+        {
+            return false;
+        }
         self.allowed_net_hosts.iter().any(|allowed| {
-            allowed == "*"
-                || target == *allowed
-                || (allowed.starts_with("*.") && target.ends_with(&allowed[1..]))
+            if allowed == "*" {
+                return true;
+            }
+            if target == *allowed {
+                return true;
+            }
+            if let Some(suffix) = allowed.strip_prefix("*.") {
+                let dot_suffix = format!(".{suffix}");
+                return target.ends_with(&dot_suffix) && target.len() > dot_suffix.len();
+            }
+            false
         })
     }
 
@@ -348,30 +375,133 @@ impl Manifest {
     }
 }
 
+fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn validate_hostname_labels(host: &str) -> Result<(), String> {
+    if host.is_empty() || host.len() > 253 {
+        return Err(format!("Invalid host '{host}' in 'net:' capability rule"));
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err(format!("Invalid host label '{label}' in 'net:{host}' capability rule"));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_net_host_rule(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("Empty host in 'net:' capability rule".to_string());
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        || raw.contains(['/', '\\', '?', '#', '@'])
+    {
+        return Err(format!("Invalid characters in 'net:{raw}' capability rule"));
+    }
+    if raw.ends_with("..") {
+        return Err(format!("Invalid trailing dots in 'net:{raw}' capability rule"));
+    }
+    let lowered = raw.to_ascii_lowercase();
+    let trimmed_dot = lowered.strip_suffix('.').unwrap_or(&lowered);
+    if lowered == "*." || trimmed_dot == "*." {
+        return Err(format!("Invalid wildcard host rule 'net:{raw}'"));
+    }
+    if raw == "*" {
+        return Ok("*".to_string());
+    }
+    let normalized = normalize_host(trimmed_dot);
+    if let Some(rest) = normalized.strip_prefix("*.") {
+        if rest.is_empty() || rest.contains('*') {
+            return Err(format!("Invalid wildcard host rule 'net:{raw}'"));
+        }
+        validate_hostname_labels(rest)?;
+        return Ok(format!("*.{rest}"));
+    }
+    if normalized.contains('*') {
+        return Err(format!("Invalid wildcard placement in 'net:{raw}'"));
+    }
+    if normalized.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(normalized);
+    }
+    if normalized.contains(':') {
+        return Err(format!("Invalid host/port syntax in 'net:{raw}' capability rule"));
+    }
+    validate_hostname_labels(&normalized)?;
+    Ok(normalized)
+}
+
+pub fn parse_http_url(raw: &str) -> Result<url::Url, String> {
+    if raw.is_empty() {
+        return Err("URL must not be empty".to_string());
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("URL contains control characters".to_string());
+    }
+    if raw.contains('\\') {
+        return Err("URL must not contain backslashes".to_string());
+    }
+    let parsed = url::Url::parse(raw).map_err(|e| format!("Invalid URL '{raw}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "Unsupported URL scheme '{}': only http and https are allowed",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("URL userinfo is not permitted".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("URL '{raw}' is missing a host"))?;
+    if normalize_host(host).is_empty() {
+        return Err(format!("URL '{raw}' has an empty host"));
+    }
+    Ok(parsed)
+}
+
 pub fn extract_url_host(url: &str) -> Option<String> {
-    let without_scheme = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(url);
-    let authority = without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
-    let host_port = authority
-        .rsplit_once('@')
-        .map(|(_, hp)| hp)
-        .unwrap_or(authority);
-    let host = if host_port.starts_with('[') {
-        host_port
-            .split(']')
-            .next()
-            .map(|h| h.trim_start_matches('[').to_string())?
-    } else {
-        host_port.split(':').next()?.to_string()
-    };
+    let parsed = parse_http_url(url).ok()?;
+    let host = normalize_host(parsed.host_str()?);
     if host.is_empty() {
         None
     } else {
         Some(host)
+    }
+}
+
+pub fn is_restricted_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_restricted_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // unique local (fc00::/7)
+                || (seg0 & 0xffc0) == 0xfe80 // link-local (fe80::/10)
+        }
     }
 }
