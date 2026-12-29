@@ -10,6 +10,8 @@ pub struct WitImportRequest {
     pub operation: String,
     #[serde(default)]
     pub target_url: Option<String>,
+    #[serde(default)]
+    pub target_path: Option<String>,
 }
 
 /// Decision returned by the host Capability Arbiter (Blueprint Page 10).
@@ -52,18 +54,10 @@ pub fn arbitrate_wit_import(req: &WitImportRequest, policy: &CapabilityPolicy) -
     }
 
     if cap == Capability::Net {
-        match &req.target_url {
-            Some(url) => {
-                let Some(host) = extract_url_host(url) else {
-                    return ArbiterDecision::Deny {
-                        code: "E0403".to_string(),
-                        reason: format!(
-                            "Module '{}' provided invalid or unsupported URL '{url}'",
-                            req.module_name
-                        ),
-                    };
-                };
-                if !policy.permits_host(&host) {
+        if let Some(url) = &req.target_url {
+            match extract_url_host(url) {
+                Some(host) if policy.permits_host(&host) => {}
+                Some(host) => {
                     return ArbiterDecision::Deny {
                         code: "E0403".to_string(),
                         reason: format!(
@@ -72,19 +66,91 @@ pub fn arbitrate_wit_import(req: &WitImportRequest, policy: &CapabilityPolicy) -
                         ),
                     };
                 }
+                None => {
+                    return ArbiterDecision::Deny {
+                        code: "E0403".to_string(),
+                        reason: format!(
+                            "Module '{}' provided invalid or unsupported URL '{url}'",
+                            req.module_name
+                        ),
+                    };
+                }
             }
-            None if policy.is_net_host_restricted() => {
+        } else if policy.is_net_host_restricted() {
+            return ArbiterDecision::Deny {
+                code: "E0403".to_string(),
+                reason: format!(
+                    "Module '{}' must supply target_url under host-restricted net policy",
+                    req.module_name
+                ),
+            };
+        }
+    }
+
+    if matches!(cap, Capability::FilesRead | Capability::FilesWrite) {
+        if let Some(path) = &req.target_path {
+            if !policy.permits_path(cap, path) {
                 return ArbiterDecision::Deny {
                     code: "E0403".to_string(),
                     reason: format!(
-                        "Module '{}' omitted target_url under host-restricted net policy",
-                        req.module_name
+                        "Module '{}' denied {} access to path '{path}' by scoped filesystem policy",
+                        req.module_name,
+                        cap.as_str()
                     ),
                 };
             }
-            None => {}
+        } else if (cap == Capability::FilesRead && policy.files_read_restricted)
+            || (cap == Capability::FilesWrite && policy.files_write_restricted)
+        {
+            return ArbiterDecision::Deny {
+                code: "E0403".to_string(),
+                reason: format!(
+                    "Module '{}' must supply target_path under scoped {} policy",
+                    req.module_name,
+                    cap.as_str()
+                ),
+            };
         }
     }
 
     ArbiterDecision::Allow
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_scoped_path_and_fails_closed_on_missing_target() {
+        let policy = CapabilityPolicy::from_allow_list(&["files.read:/tmp".to_string()]).unwrap();
+        let missing = WitImportRequest {
+            module_name: "mod_a".into(),
+            interface: "vard:runtime/files-read".into(),
+            operation: "read".into(),
+            target_url: None,
+            target_path: None,
+        };
+        assert!(matches!(
+            arbitrate_wit_import(&missing, &policy),
+            ArbiterDecision::Deny { code, .. } if code == "E0403"
+        ));
+
+        let outside = WitImportRequest {
+            target_path: Some("/etc/passwd".into()),
+            ..missing.clone()
+        };
+        assert!(matches!(
+            arbitrate_wit_import(&outside, &policy),
+            ArbiterDecision::Deny { code, .. } if code == "E0403"
+        ));
+
+        let unknown = WitImportRequest {
+            interface: "wasi:sockets/tcp".into(),
+            ..missing
+        };
+        assert!(matches!(
+            arbitrate_wit_import(&unknown, &policy),
+            ArbiterDecision::Deny { code, .. } if code == "E0402"
+        ));
+    }
 }

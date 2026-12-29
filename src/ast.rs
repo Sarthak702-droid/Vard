@@ -59,6 +59,13 @@ pub enum Item {
     Stmt(Stmt),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NeedsClauseMeta {
+    pub insert_pos: usize,
+    pub non_empty: bool,
+    pub trailing_comma: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FnDecl {
     pub name: String,
@@ -69,6 +76,9 @@ pub struct FnDecl {
     pub span: Span,
     /// Byte offset right before the `:` of the function header, used by `vard fix`.
     pub header_colon_pos: usize,
+    /// Precise insertion anchor for `vard fix` when a `needs` clause is already present.
+    #[serde(skip)]
+    pub needs_meta: Option<NeedsClauseMeta>,
     pub name_span: Span,
 }
 

@@ -55,8 +55,7 @@ impl Lockfile {
     pub fn write_to(&self, path: &Path) -> Result<(), String> {
         let toml_str =
             toml::to_string_pretty(self).map_err(|e| format!("Failed to serialize vard.lock: {e}"))?;
-        std::fs::write(path, toml_str)
-            .map_err(|e| format!("Failed to write '{}': {e}", path.display()))
+        crate::scaffold::write_file_atomic(path, toml_str.as_bytes())
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {

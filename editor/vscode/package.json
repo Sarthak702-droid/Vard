@@ -7,6 +7,13 @@
   "license": "MIT",
   "engines": { "vscode": "^1.85.0" },
   "categories": ["Programming Languages"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Custom `vard.serverPath` is restricted in untrusted workspaces to prevent untrusted binary execution.",
+      "restrictedConfigurations": ["vard.serverPath"]
+    }
+  },
   "activationEvents": ["onLanguage:vard"],
   "main": "./extension.js",
   "contributes": {
@@ -31,7 +38,8 @@
         "vard.serverPath": {
           "type": "string",
           "default": "vard",
-          "description": "Path to the Vard CLI binary used to launch `vard lsp`."
+          "scope": "machine-overridable",
+          "description": "Path to the Vard CLI binary used to launch `vard lsp` (restricted in untrusted workspaces)."
         }
       }
     }

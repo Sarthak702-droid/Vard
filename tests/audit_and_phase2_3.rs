@@ -64,6 +64,7 @@ fn wasi_capability_arbiter_enforces_deny_by_default() {
             interface: "wasi:http/outgoing-handler".into(),
             operation: "handle".into(),
             target_url: Some("https://api.stripe.com/v1/charges".into()),
+        target_path: None,
         },
         &policy,
     );
@@ -76,6 +77,7 @@ fn wasi_capability_arbiter_enforces_deny_by_default() {
             interface: "wasi:http/outgoing-handler".into(),
             operation: "handle".into(),
             target_url: Some("https://evil.example/exfil".into()),
+        target_path: None,
         },
         &policy,
     );
@@ -88,6 +90,7 @@ fn wasi_capability_arbiter_enforces_deny_by_default() {
             interface: "wasi:cli/environment".into(),
             operation: "get".into(),
             target_url: None,
+        target_path: None,
         },
         &policy,
     );
@@ -100,6 +103,7 @@ fn wasi_capability_arbiter_enforces_deny_by_default() {
             interface: "wasi:sockets/raw-tcp".into(),
             operation: "connect".into(),
             target_url: None,
+        target_path: None,
         },
         &policy,
     );

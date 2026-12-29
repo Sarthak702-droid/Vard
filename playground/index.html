@@ -3,6 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self';"
+  />
   <title>Vard Playground — Zero-Trust Capability Language</title>
   <style>
     :root {
@@ -53,6 +57,7 @@
       font-weight: 600;
       color: #fff;
     }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
     main {
       flex: 1;
       display: grid;
@@ -126,6 +131,7 @@
         <option value="violation">Capability Violation (E0401)</option>
         <option value="domain">Records & Exhaustive When</option>
       </select>
+      <button id="stopBtn" disabled>Stop</button>
       <button class="primary" id="checkBtn">Verify Capabilities</button>
     </div>
   </header>
@@ -136,7 +142,7 @@
       <div class="cap-bar" id="caps"></div>
     </section>
     <section class="pane">
-      <div class="pane-head"><span>Compiler Diagnostics & JSON Output</span><span id="status" class="badge-ok">READY</span></div>
+      <div class="pane-head"><span>Compiler Diagnostics & JSON Output</span><span id="status" class="badge-warn">INITIALIZING</span></div>
       <pre id="output"></pre>
     </section>
   </main>
@@ -146,87 +152,132 @@
       violation: `fn fetch_rate(currency: Text) -> Float:\n    # Missing 'needs net' triggers E0401!\n    res = net.get("https://api.exchange.internal/v1/{currency}")\n    res.json.get_float("rate")`,
       domain: `choice PaymentStatus:\n    Pending\n    Paid(receipt_id: Text)\n    Failed(reason: Text)\n\nfn process(status: PaymentStatus) -> Text:\n    when status:\n        Pending: "Awaiting authorization"\n        Paid(id): "Receipt #{id}"\n        Failed(reason): "Rejected: {reason}"`
     };
+    const EXEC_TIMEOUT_MS = 5000;
     const codeEl = document.getElementById("code");
     const outEl = document.getElementById("output");
     const capsEl = document.getElementById("caps");
     const statusEl = document.getElementById("status");
     const presetEl = document.getElementById("preset");
+    const checkBtn = document.getElementById("checkBtn");
+    const stopBtn = document.getElementById("stopBtn");
 
-    function analyze(src) {
-      const lines = src.split("\n");
-      const effects = [
-        { cap: "net", re: /\bnet\.(get|post|request)\s*\(/ },
-        { cap: "files.read", re: /\bfiles\.(read|exists|list)\s*\(/ },
-        { cap: "files.write", re: /\bfiles\.(write|append|delete)\s*\(/ },
-        { cap: "env", re: /\benv\.(get|has|keys)\s*\(/ }
-      ];
-      const detected = new Set();
-      const diags = [];
-      let activeFn = null;
-      let fnNeeds = new Set();
-      let cellAllows = new Set();
-      let inCell = false;
+    let worker = null;
+    let workerReady = false;
+    let pendingCheck = false;
+    let reqSeq = 1;
+    let activeReqId = null;
+    let execTimer = null;
 
-      lines.forEach((raw, idx) => {
-        const line = raw.replace(/#.*$/, "");
-        if (!line.trim()) return;
-        const fnMatch = line.match(/^fn\s+([a-zA-Z_]\w*)\b([^:]*):/);
-        if (fnMatch) {
-          activeFn = fnMatch[1];
-          fnNeeds = new Set();
-          inCell = false;
-          const nm = fnMatch[2].match(/\bneeds\s+(.+)$/);
-          if (nm) nm[1].split(/[\s,\[\]]+/).filter(Boolean).forEach(c => fnNeeds.add(c));
-          return;
-        }
-        const cellMatch = line.match(/\bcell\s+allow\s*\[([^\]]*)\]/);
-        if (cellMatch) {
-          inCell = true;
-          cellAllows = new Set(cellMatch[1].split(",").map(s => s.trim()).filter(Boolean));
-          return;
-        }
-        for (const ef of effects) {
-          const m = line.match(ef.re);
-          if (!m) continue;
-          detected.add(ef.cap);
-          const allowed = inCell ? cellAllows.has(ef.cap) : fnNeeds.has(ef.cap);
-          if (!allowed) {
-            diags.push({
-              status: "error",
-              code: inCell ? "E0405" : "E0401",
-              message: inCell ? "Capability not granted to cell" : "Undeclared capability access",
-              location: { file: "main.vd", line: idx + 1, col: m.index + 1 },
-              context: `Call to '${m[0].replace("(", "")}' requires '${ef.cap}' capability.`,
-              remediation: inCell
-                ? `Add '${ef.cap}' to cell allow [...]`
-                : `Add 'needs ${ef.cap}' to function '${activeFn || "main"}' or enclose call in 'cell allow [${ef.cap}]:'`
-            });
-          }
-        }
-      });
-
+    function renderCapPills(capabilities) {
+      const detected = new Set(capabilities || []);
       capsEl.innerHTML = ["net", "files.read", "files.write", "env"]
         .map(c => `<span class="pill ${detected.has(c) ? "active" : ""}">${detected.has(c) ? "GATE: " : ""}${c}</span>`)
         .join("");
+    }
 
-      if (diags.length === 0) {
-        statusEl.textContent = "VERIFIED";
-        statusEl.className = "badge-ok";
-        outEl.textContent = `✓ main.vd — types & capabilities verified (static browser preview)\n\nDetected capabilities: ${detected.size ? [...detected].join(", ") : "none (pure)"}\n\nNote: For full VIR execution & Rust compilation, run:\n  vard run main.vd\n  playground/build_wasm.sh`;
-      } else {
-        statusEl.textContent = `${diags.length} ERROR(S)`;
-        statusEl.className = "badge-err";
-        outEl.textContent = diags.map(d => JSON.stringify(d, null, 2)).join("\n\n");
+    function clearExecTimer() {
+      if (execTimer !== null) {
+        clearTimeout(execTimer);
+        execTimer = null;
       }
+      stopBtn.disabled = true;
+    }
+
+    function spawnWorker() {
+      if (worker) {
+        worker.terminate();
+      }
+      workerReady = false;
+      activeReqId = null;
+      clearExecTimer();
+      worker = new Worker("./worker.js");
+      worker.addEventListener("message", (ev) => {
+        const msg = ev.data || {};
+        if (msg.type === "ready") {
+          workerReady = true;
+          statusEl.textContent = msg.wasm ? "WASM READY" : "READY";
+          statusEl.className = "badge-ok";
+          if (pendingCheck) {
+            pendingCheck = false;
+            runCheck(codeEl.value);
+          }
+          return;
+        }
+        if (msg.id !== activeReqId) return;
+        activeReqId = null;
+        clearExecTimer();
+        if (msg.type === "error") {
+          statusEl.textContent = "RUNTIME ERROR";
+          statusEl.className = "badge-err";
+          outEl.textContent = `Worker error: ${msg.message}`;
+          return;
+        }
+        if (msg.type === "result") {
+          renderCapPills(msg.capabilities);
+          const diags = msg.diagnostics || [];
+          if (diags.length === 0) {
+            statusEl.textContent = msg.mode === "wasm" ? "VERIFIED (WASM)" : "VERIFIED";
+            statusEl.className = "badge-ok";
+            const capText = (msg.capabilities && msg.capabilities.length)
+              ? msg.capabilities.join(", ")
+              : "none (pure)";
+            outEl.textContent = `✓ main.vd — types & capabilities verified (${msg.mode})\n\nDetected capabilities: ${capText}\n\nNote: For full native execution & Rust compilation, run:\n  vard run main.vd\n  playground/build_wasm.sh`;
+          } else {
+            statusEl.textContent = `${diags.length} ERROR(S)`;
+            statusEl.className = "badge-err";
+            outEl.textContent = diags.map(d => JSON.stringify(d, null, 2)).join("\n\n");
+          }
+        }
+      });
+      worker.addEventListener("error", (err) => {
+        clearExecTimer();
+        activeReqId = null;
+        statusEl.textContent = "WORKER ERROR";
+        statusEl.className = "badge-err";
+        outEl.textContent = `Worker crashed: ${err.message || err}`;
+      });
+    }
+
+    function runCheck(source) {
+      if (!workerReady) {
+        pendingCheck = true;
+        statusEl.textContent = "LOADING";
+        statusEl.className = "badge-warn";
+        return;
+      }
+      clearExecTimer();
+      const id = reqSeq++;
+      activeReqId = id;
+      stopBtn.disabled = false;
+      statusEl.textContent = "RUNNING";
+      statusEl.className = "badge-warn";
+      execTimer = setTimeout(() => {
+        if (activeReqId === id) {
+          terminateExecution("Execution timed out after 5s and was terminated.");
+        }
+      }, EXEC_TIMEOUT_MS);
+      worker.postMessage({ type: "check", id, source });
+    }
+
+    function terminateExecution(reason) {
+      clearExecTimer();
+      activeReqId = null;
+      statusEl.textContent = "TERMINATED";
+      statusEl.className = "badge-err";
+      outEl.textContent = reason;
+      spawnWorker();
     }
 
     presetEl.addEventListener("change", () => {
       codeEl.value = PRESETS[presetEl.value];
-      analyze(codeEl.value);
+      runCheck(codeEl.value);
     });
-    document.getElementById("checkBtn").addEventListener("click", () => analyze(codeEl.value));
+    checkBtn.addEventListener("click", () => runCheck(codeEl.value));
+    stopBtn.addEventListener("click", () => terminateExecution("Execution terminated by user."));
+
     codeEl.value = PRESETS.cell;
-    analyze(codeEl.value);
+    spawnWorker();
+    runCheck(codeEl.value);
   </script>
 </body>
 </html>

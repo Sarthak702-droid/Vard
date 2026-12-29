@@ -344,6 +344,7 @@ fn p0_16_attenuates_nested_cell_and_enforces_fn_caps_at_runtime() {
     };
 
     let sneaky_fn = VirFn {
+        return_type: None,
         name: "sneaky".to_string(),
         params: vec![],
         effect_boundary: std::collections::BTreeSet::new(),
@@ -354,6 +355,7 @@ fn p0_16_attenuates_nested_cell_and_enforces_fn_caps_at_runtime() {
     env_cap.insert(Capability::Env);
 
     let program = VirProgram {
+        imports: vec![],
         records: vec![],
         choices: vec![],
         functions: vec![sneaky_fn],
@@ -475,6 +477,7 @@ fn p0_18_rejects_malformed_urls_and_wildcard_rules() {
                 interface: "wasi:http/outgoing-handler".into(),
                 operation: "handle".into(),
                 target_url: Some(bad_url.into()),
+                target_path: None,
             },
             &p,
         );
@@ -491,6 +494,7 @@ fn p0_18_rejects_malformed_urls_and_wildcard_rules() {
             interface: "wasi:http/outgoing-handler".into(),
             operation: "handle".into(),
             target_url: None,
+            target_path: None,
         },
         &p,
     );
@@ -548,4 +552,67 @@ fn main():
         "expected host_denied on uppercase redirect, got: {}",
         out.stdout
     );
+}
+
+#[test]
+fn p1_25_runtime_and_checker_soundness_fixes() {
+    // 1. Exact Int vs Float comparison above 2^53
+    let eq_src = r#"
+fn main():
+    a = 9007199254740993
+    b = 9007199254740992.0
+    terminal.print(a == b, 10 == 10.0, "hi"[-1], CellError(kind: "k", message: "a\"b\nc", attempts: 2))
+"#;
+    let u = compile_source(eq_src, "eq.vd", &CapabilityPolicy::unrestricted());
+    assert!(u.diagnostics.is_empty(), "diags: {:?}", u.diagnostics);
+    let out = runtime::run_captured(u.vir.as_ref().unwrap(), &u.policy).unwrap();
+    assert!(out.stdout.starts_with("false true i "), "got: {}", out.stdout);
+    assert!(out.stdout.contains("a\\\"b\\nc") || out.stdout.contains("a\"b\nc"), "expected escaped CellError: {}", out.stdout);
+
+    // 2. Unknown type name must emit E0302
+    let bad_ty = "fn f(x: Str) -> Int:\n    1\n";
+    let u2 = compile_source(bad_ty, "bad_ty.vd", &CapabilityPolicy::unrestricted());
+    assert!(u2.diagnostics.iter().any(|d| d.code == "E0302"), "expected E0302: {:?}", u2.diagnostics);
+
+    // 3. Argument type mismatch must emit E0301
+    let bad_arg = "fn add(a: Int, b: Int) -> Int:\n    a + b\nfn main():\n    add(\"nope\", 2)\n";
+    let u3 = compile_source(bad_arg, "bad_arg.vd", &CapabilityPolicy::unrestricted());
+    assert!(u3.diagnostics.iter().any(|d| d.code == "E0301"), "expected E0301: {:?}", u3.diagnostics);
+
+    // 4. Final `if` without `else` in non-Unit function must emit E0307
+    let bad_if = "fn f(c: Bool) -> Int:\n    if c:\n        1\n";
+    let u4 = compile_source(bad_if, "bad_if.vd", &CapabilityPolicy::unrestricted());
+    assert!(u4.diagnostics.iter().any(|d| d.code == "E0307"), "expected E0307: {:?}", u4.diagnostics);
+
+    // 5. Incompatible `when` arm types must emit E0301
+    let bad_when = r#"
+fn f(x: Int) -> Int:
+    when x:
+        1: 10
+        _: "nope"
+"#;
+    let u5 = compile_source(bad_when, "bad_when.vd", &CapabilityPolicy::unrestricted());
+    assert!(u5.diagnostics.iter().any(|d| d.code == "E0301"), "expected E0301: {:?}", u5.diagnostics);
+
+    // 6. net.request works against local HTTP server
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPONG";
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+    let req_src = format!(
+        r#"
+fn main() needs net:
+    terminal.print(net.request("GET", "http://127.0.0.1:{port}/ping").text)
+"#
+    );
+    let u6 = compile_source(&req_src, "net_req.vd", &CapabilityPolicy::unrestricted());
+    assert!(u6.diagnostics.is_empty(), "diags: {:?}", u6.diagnostics);
+    let out6 = runtime::run_captured(u6.vir.as_ref().unwrap(), &u6.policy).unwrap();
+    assert_eq!(out6.stdout.trim(), "PONG");
 }
