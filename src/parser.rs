@@ -284,8 +284,7 @@ impl Parser {
     ) -> Option<(Vec<SpannedCap>, NeedsClauseMeta)> {
         let mut caps = Vec::new();
         let mut trailing_comma = false;
-        let insert_pos;
-        if matches!(self.peek_kind(), TokenKind::LBracket) {
+        let insert_pos = if matches!(self.peek_kind(), TokenKind::LBracket) {
             self.advance();
             if !matches!(self.peek_kind(), TokenKind::RBracket) {
                 loop {
@@ -302,7 +301,7 @@ impl Parser {
                 }
             }
             let rbracket = self.expect(&TokenKind::RBracket, "']'")?;
-            insert_pos = rbracket.span.start;
+            rbracket.span.start
         } else if require_brackets {
             let tok = self.peek().clone();
             self.diagnostics.push(Diagnostic::error(
@@ -321,11 +320,10 @@ impl Parser {
                     let comma = self.advance().span;
                     if matches!(self.peek_kind(), TokenKind::Colon | TokenKind::Eof) {
                         trailing_comma = true;
-                        insert_pos = comma.end;
                         return Some((
                             caps,
                             NeedsClauseMeta {
-                                insert_pos,
+                                insert_pos: comma.end,
                                 non_empty: true,
                                 trailing_comma,
                             },
@@ -335,8 +333,8 @@ impl Parser {
                     break;
                 }
             }
-            insert_pos = caps.last().map(|c| c.span.end).unwrap_or(self.peek().span.start);
-        }
+            caps.last().map(|c| c.span.end).unwrap_or(self.peek().span.start)
+        };
         let non_empty = !caps.is_empty();
         Some((
             caps,
