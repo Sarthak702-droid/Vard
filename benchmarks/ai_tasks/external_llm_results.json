@@ -1,0 +1,661 @@
+{
+  "benchmark": "vard-v0.1-blind-external-llm",
+  "generated_at": "2026-12-29T18:20:17.638821+00:00",
+  "reference": "llms.txt",
+  "isolation": "Each prompt ran via `opencode run --archived` in an empty temporary directory with stdin=/dev/null; only `llms.txt` and the task prompt were supplied.",
+  "max_retries": 2,
+  "summary": {
+    "models_evaluated": 3,
+    "total_tasks_per_model": 10,
+    "overall_first_pass_check_rate": 1.0,
+    "overall_first_pass_full_rate": 1.0,
+    "overall_final_pass_rate": 1.0
+  },
+  "models": [
+    {
+      "model": "opencode:opencode/deepseek-v4.1-flash-free",
+      "total_tasks": 10,
+      "first_pass_check_passed": 10,
+      "first_pass_check_rate": 1.0,
+      "first_pass_full_passed": 10,
+      "first_pass_full_rate": 1.0,
+      "recovered_via_diagnostics": 0,
+      "final_passed": 10,
+      "final_pass_rate": 1.0,
+      "total_latency_s": 83.61,
+      "tasks": [
+        {
+          "task": "01_pure_fee_calc",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 3.53,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "fee=6.25",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "02_default_greeting",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 4.33,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "Hi Vard\nWelcome, Vard.",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "03_record_optional_fallback",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 5.86,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "unassigned@internal.corp",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "04_choice_exhaustive_match",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 5.31,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "pending\npaid #100\nfailed: declined",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "05_net_capability_cell",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 5.83,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "rate=1.08",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "06_env_lookup_fallback",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 28.47,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "api=http://localhost:8080",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "07_files_read_guard",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 7.21,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "len=5438",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "08_panic_recovery_cell",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 7.5,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "kind=panic attempts=2",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "09_loop_sum_mutable",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 4.03,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "sum=100",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "10_manifest_host_scope",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 11.54,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "TOML validated",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "model": "opencode:opencode/mimo-v2.6-flash-free",
+      "total_tasks": 10,
+      "first_pass_check_passed": 10,
+      "first_pass_check_rate": 1.0,
+      "first_pass_full_passed": 10,
+      "first_pass_full_rate": 1.0,
+      "recovered_via_diagnostics": 0,
+      "final_passed": 10,
+      "final_pass_rate": 1.0,
+      "total_latency_s": 123.5,
+      "tasks": [
+        {
+          "task": "01_pure_fee_calc",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 9.16,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "fee=6.25",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "02_default_greeting",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 10.45,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "Hi Vard\nWelcome, Vard.",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "03_record_optional_fallback",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 6.09,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "unassigned@internal.corp",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "04_choice_exhaustive_match",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 15.35,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "pending\npaid #100\nfailed: declined",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "05_net_capability_cell",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 6.55,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "rate=1.08",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "06_env_lookup_fallback",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 13.16,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "api=http://localhost:8080",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "07_files_read_guard",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 8.33,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "len=5438",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "08_panic_recovery_cell",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 19.25,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "kind=panic attempts=2",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "09_loop_sum_mutable",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 6.84,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "sum=100",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "10_manifest_host_scope",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 28.32,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "TOML validated",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "model": "opencode:opencode/big-pickle",
+      "total_tasks": 10,
+      "first_pass_check_passed": 10,
+      "first_pass_check_rate": 1.0,
+      "first_pass_full_passed": 10,
+      "first_pass_full_rate": 1.0,
+      "recovered_via_diagnostics": 0,
+      "final_passed": 10,
+      "final_pass_rate": 1.0,
+      "total_latency_s": 121.12,
+      "tasks": [
+        {
+          "task": "01_pure_fee_calc",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 9.12,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "fee=6.25",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "02_default_greeting",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 10.33,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "Hi Vard\nWelcome, Vard.",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "03_record_optional_fallback",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 6.4,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "unassigned@internal.corp",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "04_choice_exhaustive_match",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 9.59,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "pending\npaid #100\nfailed: declined",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "05_net_capability_cell",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 12.08,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "rate=1.08",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "06_env_lookup_fallback",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 21.67,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "api=http://localhost:8080",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "07_files_read_guard",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 19.49,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "len=5438",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "08_panic_recovery_cell",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 9.67,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "kind=panic attempts=2",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "09_loop_sum_mutable",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 15.87,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "sum=100",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        },
+        {
+          "task": "10_manifest_host_scope",
+          "first_pass_check": true,
+          "first_pass_full": true,
+          "final_pass": true,
+          "recovered": false,
+          "attempts_used": 1,
+          "latency_s": 6.9,
+          "attempts": [
+            {
+              "attempt": 1,
+              "check_pass": true,
+              "run_pass": true,
+              "output_pass": true,
+              "stdout": "TOML validated",
+              "error_codes": [],
+              "error": ""
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "A 4th model (`opencode:opencode/nemotron-3.5-lightning-free`) was also attempted and stopped early after hitting 90s timeouts on tasks 02 and 04; it passed 01_pure_fee_calc first-pass and hit E0201/E0302 on 03_record_optional_fallback."
+  ]
+}

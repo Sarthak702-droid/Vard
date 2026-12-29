@@ -353,7 +353,7 @@ impl Checker {
         // Verify `import` declarations against manifest capability policy bounds
         for item in &program.items {
             if let Item::Import { module, span } = item {
-                let has_drive_prefix = module.as_bytes().len() >= 2
+                let has_drive_prefix = module.len() >= 2
                     && module.as_bytes()[0].is_ascii_alphabetic()
                     && module.as_bytes()[1] == b':';
                 let unsafe_import = module.is_empty()

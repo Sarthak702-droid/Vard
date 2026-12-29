@@ -27,6 +27,7 @@
       "id": "05_net_capability_cell",
       "prompt": "Write `fetch_rate(currency: Text) -> Float needs net` using `net.get` and call it inside a `cell allow [net], timeout 2s, retry 2`.",
       "expected_stdout": "rate=1.08",
+      "manifest_allow": ["net"],
       "mock_http": {
         "replace_host": "https://api.exchange.internal",
         "path": "/v1/EUR",
@@ -36,12 +37,15 @@
     {
       "id": "06_env_lookup_fallback",
       "prompt": "Write a function requiring `env` that reads `API_URL` and falls back to `http://localhost:8080`.",
-      "expected_stdout": "api=http://localhost:8080"
+      "expected_stdout": "api=http://localhost:8080",
+      "manifest_allow": ["env"]
     },
     {
       "id": "07_files_read_guard",
       "prompt": "Write `load_config(path: Text) -> Text needs files.read` and call it safely inside a cell with `allow [files.read]`.",
-      "expected_stdout_regex": "^len=[1-9][0-9]*$"
+      "expected_stdout_regex": "^len=[1-9][0-9]*$",
+      "manifest_allow": ["files.read:."],
+      "stage_files": ["llms.txt"]
     },
     {
       "id": "08_panic_recovery_cell",

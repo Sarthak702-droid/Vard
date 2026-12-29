@@ -13,4 +13,5 @@ pub mod parser;
 pub mod runtime;
 pub mod scaffold;
 pub mod vir;
+pub mod wasm;
 pub mod wasi_bridge;

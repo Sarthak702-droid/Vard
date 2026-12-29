@@ -45,6 +45,50 @@ jobs:
             exit 1
           }
 
+  wasm:
+    name: Browser WASM Playground Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: wasm32
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Build vard.wasm and verify exports in Node.js
+        run: |
+          sh playground/build_wasm.sh
+          node -e '
+            const fs = require("fs");
+            const bytes = fs.readFileSync("playground/vard.wasm");
+            WebAssembly.instantiate(bytes, {}).then(({ instance }) => {
+              const e = instance.exports;
+              for (const fn of ["vard_alloc", "vard_dealloc", "vard_free_result", "vard_check_json", "vard_run_json"]) {
+                if (typeof e[fn] !== "function") throw new Error("Missing export: " + fn);
+              }
+              const call = (name, src) => {
+                const buf = Buffer.from(src, "utf8");
+                const ptr = e.vard_alloc(buf.length);
+                new Uint8Array(e.memory.buffer, ptr, buf.length).set(buf);
+                const out = e[name](ptr, buf.length);
+                const len = new DataView(e.memory.buffer).getUint32(out, true);
+                const txt = Buffer.from(e.memory.buffer, out + 4, len).toString("utf8");
+                e.vard_free_result(out);
+                e.vard_dealloc(ptr, buf.length);
+                return JSON.parse(txt);
+              };
+              const chk = call("vard_check_json", "fn f() -> Text:\n    net.get(\"https://x\").body\n");
+              if (chk.ok !== false || chk.diagnostics[0].code !== "E0401") throw new Error("check failed: " + JSON.stringify(chk));
+              const run = call("vard_run_json", "fn main():\n    terminal.print(\"wasm ok\")\n");
+              if (!run.ok || run.stdout.trim() !== "wasm ok") throw new Error("run failed: " + JSON.stringify(run));
+              console.log("WASM smoke check passed!");
+            }).catch((err) => { console.error(err); process.exit(1); });
+          '
+
   lint:
     name: Lint, Format & Audit
     runs-on: ubuntu-latest
