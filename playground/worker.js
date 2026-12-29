@@ -1,0 +1,212 @@
+/* Vard Playground Web Worker — isolates static/WASM execution off the UI thread. */
+"use strict";
+
+function stripCommentsAndStrings(src) {
+  let out = "";
+  let inStr = false;
+  let inComment = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inComment) {
+      if (ch === "\n") {
+        inComment = false;
+        out += "\n";
+      } else {
+        out += " ";
+      }
+      continue;
+    }
+    if (inStr) {
+      if (ch === "\\" && i + 1 < src.length) {
+        out += src[i + 1] === "\n" ? "\n" : "  ";
+        i += 1;
+      } else if (ch === "\"") {
+        inStr = false;
+        out += " ";
+      } else {
+        out += ch === "\n" ? "\n" : " ";
+      }
+      continue;
+    }
+    if (ch === "#") {
+      inComment = true;
+      out += " ";
+    } else if (ch === "\"") {
+      inStr = true;
+      out += " ";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function analyzeStatic(src) {
+  const cleaned = stripCommentsAndStrings(src);
+  const lines = cleaned.split("\n");
+  const effects = [
+    { cap: "net", re: /\bnet\.(get|post|request)\s*\(/ },
+    { cap: "files.read", re: /\bfiles\.(read|exists|list)\s*\(/ },
+    { cap: "files.write", re: /\bfiles\.(write|append|delete)\s*\(/ },
+    { cap: "env", re: /\benv\.(get|has|keys)\s*\(/ },
+  ];
+  const detected = new Set();
+  const diags = [];
+  let activeFn = null;
+  let fnNeeds = new Set();
+  let cellAllows = new Set();
+  let inCell = false;
+
+  lines.forEach((line, idx) => {
+    if (!line.trim()) return;
+    const fnMatch = line.match(/^fn\s+([a-zA-Z_]\w*)\b([^:]*):/);
+    if (fnMatch) {
+      activeFn = fnMatch[1];
+      fnNeeds = new Set();
+      inCell = false;
+      const nm = fnMatch[2].match(/\bneeds\s+(.+)$/);
+      if (nm) {
+        nm[1]
+          .split(/[\s,\[\]]+/)
+          .filter(Boolean)
+          .forEach((c) => fnNeeds.add(c));
+      }
+      return;
+    }
+    const cellMatch = line.match(/\bcell\s+allow\s*\[([^\]]*)\]/);
+    if (cellMatch) {
+      inCell = true;
+      cellAllows = new Set(
+        cellMatch[1]
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      );
+      return;
+    }
+    for (const ef of effects) {
+      const m = line.match(ef.re);
+      if (!m) continue;
+      detected.add(ef.cap);
+      const allowed = inCell ? cellAllows.has(ef.cap) : fnNeeds.has(ef.cap);
+      if (!allowed) {
+        diags.push({
+          status: "error",
+          code: inCell ? "E0405" : "E0401",
+          message: inCell
+            ? "Capability not granted to cell"
+            : "Undeclared capability access",
+          location: { file: "main.vd", line: idx + 1, col: m.index + 1 },
+          context: `Call to '${m[0].replace("(", "")}' requires '${ef.cap}' capability.`,
+          remediation: inCell
+            ? `Add '${ef.cap}' to cell allow [...]`
+            : `Add 'needs ${ef.cap}' to function '${activeFn || "main"}' or enclose call in 'cell allow [${ef.cap}]:'`,
+        });
+      }
+    }
+  });
+
+  return {
+    mode: "static",
+    capabilities: Array.from(detected),
+    diagnostics: diags,
+  };
+}
+
+let wasmInstance = null;
+let wasmReady = false;
+
+async function initWasm() {
+  try {
+    const resp = await fetch("./vard.wasm");
+    if (!resp.ok) {
+      return false;
+    }
+    const bytes = await resp.arrayBuffer();
+    const { instance } = await WebAssembly.instantiate(bytes, {});
+    if (
+      instance.exports &&
+      typeof instance.exports.vard_check_json === "function"
+    ) {
+      wasmInstance = instance;
+      wasmReady = true;
+      return true;
+    }
+  } catch (_) {
+    // Graceful fallback to static analyzer when vard.wasm is not built.
+  }
+  return false;
+}
+
+const initPromise = initWasm().then((ok) => {
+  self.postMessage({ type: "ready", wasm: ok });
+  return ok;
+});
+
+function callWasmJson(fnName, input) {
+  const exp = wasmInstance.exports;
+  if (
+    typeof exp[fnName] !== "function" ||
+    typeof exp.vard_alloc !== "function" ||
+    typeof exp.vard_dealloc !== "function" ||
+    !exp.memory
+  ) {
+    throw new Error("WASM exports incomplete.");
+  }
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const srcBytes = enc.encode(input);
+  const inPtr = exp.vard_alloc(srcBytes.length);
+  if (!inPtr) {
+    throw new Error("vard_alloc failed (out of memory).");
+  }
+  try {
+    new Uint8Array(exp.memory.buffer, inPtr, srcBytes.length).set(srcBytes);
+    const outPtr = exp[fnName](inPtr, srcBytes.length);
+    if (!outPtr) {
+      throw new Error(`${fnName} returned null pointer.`);
+    }
+    const view = new DataView(exp.memory.buffer);
+    const len = view.getUint32(outPtr, true);
+    const text = dec.decode(new Uint8Array(exp.memory.buffer, outPtr + 4, len));
+    if (typeof exp.vard_free_result === "function") {
+      exp.vard_free_result(outPtr);
+    }
+    return JSON.parse(text);
+  } finally {
+    exp.vard_dealloc(inPtr, srcBytes.length);
+  }
+}
+
+self.addEventListener("message", async (ev) => {
+  const msg = ev.data || {};
+  if (msg.type !== "check") return;
+  await initPromise;
+  const reqId = msg.id;
+  const source = typeof msg.source === "string" ? msg.source : "";
+  try {
+    if (wasmReady && wasmInstance) {
+      const result = callWasmJson("vard_check_json", source);
+      self.postMessage({
+        type: "result",
+        id: reqId,
+        mode: "wasm",
+        capabilities: Array.isArray(result.capabilities)
+          ? result.capabilities
+          : analyzeStatic(source).capabilities,
+        diagnostics: Array.isArray(result.diagnostics)
+          ? result.diagnostics
+          : [],
+      });
+      return;
+    }
+    const res = analyzeStatic(source);
+    self.postMessage({ type: "result", id: reqId, ...res });
+  } catch (err) {
+    self.postMessage({
+      type: "error",
+      id: reqId,
+      message: err && err.message ? err.message : String(err),
+    });
+  }
+});
