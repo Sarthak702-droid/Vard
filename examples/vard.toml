@@ -1,0 +1,8 @@
+[package]
+name = "vard-examples"
+version = "0.1.0"
+vard_version = "0.1.0"
+entry = "01_hello.vd"
+
+[capabilities]
+allow = ["net", "files.read", "env"]
