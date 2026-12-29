@@ -349,6 +349,12 @@ pub struct RunOutput {
     pub stderr: String,
 }
 
+pub struct IsolatedRunResult {
+    pub outcome: Result<Value, RuntimeError>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 pub fn run(program: &VirProgram, policy: &CapabilityPolicy) -> Result<Value, RuntimeError> {
     let mut vm = Vm::new(
         Arc::new(program.clone()),
@@ -383,6 +389,80 @@ pub fn run_captured(
         value,
         stdout: out,
         stderr: err,
+    })
+}
+
+/// Executes a program in an isolated OS thread with panic containment and
+/// buffered stdio capture (used by `vard test` so an uncaught `sys.panic`
+/// outside a `cell` fails only that test file instead of aborting the suite).
+pub fn run_captured_isolated(
+    program: &VirProgram,
+    policy: &CapabilityPolicy,
+) -> IsolatedRunResult {
+    let program = Arc::new(program.clone());
+    let policy = Arc::new(policy.clone());
+    let (sink, stdout, stderr) = OutputSink::buffered();
+    let (tx, rx) = mpsc::channel();
+
+    ensure_cell_panic_hook();
+    let spawned = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            IN_VARD_CELL.with(|f| f.set(true));
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let mut vm = Vm::new(
+                    program,
+                    policy,
+                    sink,
+                    None,
+                    Arc::new(AtomicBool::new(false)),
+                    None,
+                    None,
+                );
+                vm.execute_program()
+            }));
+            IN_VARD_CELL.with(|f| f.set(false));
+
+            let out = stdout.lock().map(|s| s.clone()).unwrap_or_default();
+            let err = stderr.lock().map(|s| s.clone()).unwrap_or_default();
+            let outcome = match result {
+                Ok(val_res) => val_res,
+                Err(payload) => {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "Test thread panicked".to_string()
+                    };
+                    Err(RuntimeError::err("panic", msg))
+                }
+            };
+            let _ = tx.send(IsolatedRunResult {
+                outcome,
+                stdout: out,
+                stderr: err,
+            });
+        });
+
+    if let Err(e) = spawned {
+        return IsolatedRunResult {
+            outcome: Err(RuntimeError::err(
+                "resource_error",
+                format!("Failed to spawn isolated test thread: {e}"),
+            )),
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+    }
+
+    rx.recv().unwrap_or_else(|_| IsolatedRunResult {
+        outcome: Err(RuntimeError::err(
+            "panic",
+            "Isolated test thread aborted unexpectedly",
+        )),
+        stdout: String::new(),
+        stderr: String::new(),
     })
 }
 

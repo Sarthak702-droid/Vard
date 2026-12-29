@@ -19,10 +19,7 @@ pub fn run_stdio_server() -> i32 {
     let mut docs: HashMap<String, String> = HashMap::new();
     let mut shutdown_requested = false;
 
-    loop {
-        let Some(msg) = read_message(&mut reader) else {
-            break;
-        };
+    while let Some(msg) = read_message(&mut reader) {
         let id = msg.get("id").cloned();
         let method = msg
             .get("method")
