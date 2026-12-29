@@ -117,13 +117,11 @@ impl Lockfile {
         for (name, exp_pkg) in &expected.packages {
             match self.packages.get(name) {
                 None => mismatches.push(format!("Missing dependency '{name}' in vard.lock")),
-                Some(actual) if actual.sha256 != exp_pkg.sha256 => {
-                    let a_short: String = actual.sha256.chars().take(12).collect();
-                    let e_short: String = exp_pkg.sha256.chars().take(12).collect();
-                    mismatches.push(format!(
-                        "Checksum/capability drift for '{name}': lock={a_short} manifest={e_short}"
-                    ));
-                }
+                Some(actual) if actual.sha256 != exp_pkg.sha256 => mismatches.push(format!(
+                    "Checksum/capability drift for '{name}': lock={} manifest={}",
+                    short_hash(&actual.sha256),
+                    short_hash(&exp_pkg.sha256)
+                )),
                 _ => {}
             }
         }
@@ -137,6 +135,10 @@ impl Lockfile {
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 implementation (zero external crate overhead).
+fn short_hash(s: &str) -> String {
+    s.chars().take(12).collect()
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -162,6 +164,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
+    // Keep chunks_exact for compatibility with Rust toolchains older than 1.88.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     for chunk in msg.chunks_exact(64) {
         let mut w = [0u32; 64];
         for i in 0..16 {

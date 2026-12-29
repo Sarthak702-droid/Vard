@@ -919,3 +919,135 @@ fn p0_19_files_delete_removes_symlink_not_target() {
     assert!(!link.exists() && std::fs::symlink_metadata(&link).is_err(), "symlink should be removed");
     assert!(target.exists(), "symlink target must be preserved");
 }
+
+#[test]
+fn p1_20_blocks_range_and_text_oom_in_cells() {
+    let range_src = r#"
+fn main():
+    t = cell allow [], timeout 2s:
+        range(0, 50000000)
+    when t:
+        Ok(_):
+            terminal.print("UNEXPECTED_OK")
+        Broken(e):
+            terminal.print("RANGE={e.kind}")
+"#;
+    let u = compile_source(range_src, "range_oom.vd", &CapabilityPolicy::unrestricted());
+    assert!(u.diagnostics.is_empty(), "diags: {:?}", u.diagnostics);
+    let out = runtime::run_captured(u.vir.as_ref().unwrap(), &u.policy).unwrap();
+    assert!(
+        out.stdout.contains("RANGE=memory_limit"),
+        "expected memory_limit for huge range(), got: {}",
+        out.stdout
+    );
+
+    let replace_src = r#"
+fn main():
+    t = cell allow [], timeout 2s:
+        var s = "a"
+        var i = 0
+        while i < 16:
+            s = s + s
+            i += 1
+        s.replace("a", "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789")
+    when t:
+        Ok(_):
+            terminal.print("UNEXPECTED_OK")
+        Broken(e):
+            terminal.print("REPLACE={e.kind}")
+"#;
+    let u2 = compile_source(replace_src, "replace_oom.vd", &CapabilityPolicy::unrestricted());
+    assert!(u2.diagnostics.is_empty(), "diags: {:?}", u2.diagnostics);
+    let out2 = runtime::run_captured(u2.vir.as_ref().unwrap(), &u2.policy).unwrap();
+    assert!(
+        out2.stdout.contains("REPLACE=memory_limit"),
+        "expected memory_limit for huge replace(), got: {}",
+        out2.stdout
+    );
+}
+
+#[test]
+fn p1_20_lsp_rejects_oversized_content_length() {
+    let mut child = Command::new(vard_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    write!(stdin, "Content-Length: 999999999\r\n\r\n").unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "LSP should exit cleanly on oversized Content-Length");
+}
+
+#[test]
+fn p1_21_handles_i64_min_deep_nesting_empty_tokens_and_short_lockfile_hash() {
+    // 1. i64::MIN arithmetic must not panic in VIR folding or runtime
+    let src = r#"
+fn main():
+    a = -9223372036854775807 - 1
+    t1 = cell allow []:
+        a / -1
+    t2 = cell allow []:
+        a % -1
+    t3 = cell allow []:
+        -a
+    t4 = cell allow []:
+        math.abs(a)
+    t5 = cell allow []:
+        xs = [1, 2, 3]
+        xs[a]
+    terminal.print(t1, t2, t3, t4, t5)
+"#;
+    let u = compile_source(src, "i64_min.vd", &CapabilityPolicy::unrestricted());
+    assert!(u.diagnostics.is_empty(), "diags: {:?}", u.diagnostics);
+    let out = runtime::run_captured(u.vir.as_ref().unwrap(), &u.policy).unwrap();
+    assert!(out.stdout.contains("overflow"), "expected overflow error, got: {}", out.stdout);
+    assert!(out.stdout.contains("index_error"), "expected index_error, got: {}", out.stdout);
+
+    // 2. Empty token slice must not panic in parse_tokens
+    let (_prog, diags) = vard::parser::parse_tokens(vec![], "empty.vd");
+    assert!(diags.is_empty());
+
+    // 3. Deeply nested parens must emit E0201 instead of overflowing the stack
+    let deep = format!("fn main():\n    x = {}1{}\n", "(".repeat(200), ")".repeat(200));
+    let (_prog, deep_diags) = vard::parser::parse(&deep, "deep.vd");
+    assert!(
+        deep_diags.iter().any(|d| d.code == "E0201"),
+        "expected E0201 for deep nesting, got: {:?}",
+        deep_diags
+    );
+
+    // 4. Short/corrupt sha256 in vard.lock must not panic
+    let manifest = vard::manifest::Manifest::parse(
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { version = \"1.0.0\", allow = [] }\n",
+    )
+    .unwrap();
+    let mut lock = vard::lockfile::Lockfile::from_manifest(&manifest);
+    lock.packages.get_mut("dep").unwrap().sha256 = "abc".to_string();
+    let drifts = lock.verify_against(&manifest);
+    assert_eq!(drifts.len(), 1);
+    assert!(drifts[0].contains("lock=abc"));
+
+    // 5. UTF-8 mid-char offsets in diagnostics must not panic
+    let src_utf8 = "x = \"🚀\"\n";
+    let d = vard::diagnostics::Diagnostic::error(
+        "E0001",
+        "msg",
+        "u.vd",
+        vard::diagnostics::Span::new(6, 7),
+        "ctx",
+        "help",
+    );
+    let _rendered = d.render(src_utf8);
+    let d_fix = d.with_fix(vard::diagnostics::SuggestedFix {
+        start: 6,
+        end: 7,
+        replacement: "!".to_string(),
+        description: "bad utf8 fix".to_string(),
+    });
+    let (_fixed, count) = vard::diagnostics::apply_fixes(src_utf8, &[d_fix]);
+    assert_eq!(count, 0);
+}

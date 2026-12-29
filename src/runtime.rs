@@ -10,6 +10,7 @@ const MAX_REDIRECTS: usize = 5;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FILE_READ_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_CELL_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
+const MAX_RANGE_LEN: usize = 1_000_000;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -349,6 +350,12 @@ pub struct RunOutput {
     pub stderr: String,
 }
 
+pub struct IsolatedRunResult {
+    pub outcome: Result<Value, RuntimeError>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
 pub fn run(program: &VirProgram, policy: &CapabilityPolicy) -> Result<Value, RuntimeError> {
     let mut vm = Vm::new(
         Arc::new(program.clone()),
@@ -383,6 +390,80 @@ pub fn run_captured(
         value,
         stdout: out,
         stderr: err,
+    })
+}
+
+/// Executes a program in an isolated OS thread with panic containment and
+/// buffered stdio capture (used by `vard test` so an uncaught `sys.panic`
+/// outside a `cell` fails only that test file instead of aborting the suite).
+pub fn run_captured_isolated(
+    program: &VirProgram,
+    policy: &CapabilityPolicy,
+) -> IsolatedRunResult {
+    let program = Arc::new(program.clone());
+    let policy = Arc::new(policy.clone());
+    let (sink, stdout, stderr) = OutputSink::buffered();
+    let (tx, rx) = mpsc::channel();
+
+    ensure_cell_panic_hook();
+    let spawned = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            IN_VARD_CELL.with(|f| f.set(true));
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let mut vm = Vm::new(
+                    program,
+                    policy,
+                    sink,
+                    None,
+                    Arc::new(AtomicBool::new(false)),
+                    None,
+                    None,
+                );
+                vm.execute_program()
+            }));
+            IN_VARD_CELL.with(|f| f.set(false));
+
+            let out = stdout.lock().map(|s| s.clone()).unwrap_or_default();
+            let err = stderr.lock().map(|s| s.clone()).unwrap_or_default();
+            let outcome = match result {
+                Ok(val_res) => val_res,
+                Err(payload) => {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "Test thread panicked".to_string()
+                    };
+                    Err(RuntimeError::err("panic", msg))
+                }
+            };
+            let _ = tx.send(IsolatedRunResult {
+                outcome,
+                stdout: out,
+                stderr: err,
+            });
+        });
+
+    if let Err(e) = spawned {
+        return IsolatedRunResult {
+            outcome: Err(RuntimeError::err(
+                "resource_error",
+                format!("Failed to spawn isolated test thread: {e}"),
+            )),
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+    }
+
+    rx.recv().unwrap_or_else(|_| IsolatedRunResult {
+        outcome: Err(RuntimeError::err(
+            "panic",
+            "Isolated test thread aborted unexpectedly",
+        )),
+        stdout: String::new(),
+        stderr: String::new(),
     })
 }
 
@@ -612,13 +693,23 @@ impl Vm {
                         format!("Cannot reassign immutable binding '{name}'"),
                     ));
                 }
+                let mut charge_bytes = 0usize;
                 entry.value = match op {
                     AssignOp::Assign => value,
-                    AssignOp::AddAssign => eval_binary(BinaryOp::Add, entry.value.clone(), value)?,
+                    AssignOp::AddAssign => {
+                        let out = eval_binary(BinaryOp::Add, entry.value.clone(), value)?;
+                        if matches!(out, Value::Text(_) | Value::List(_)) {
+                            charge_bytes = estimate_value_bytes(&out);
+                        }
+                        out
+                    }
                     AssignOp::SubAssign => eval_binary(BinaryOp::Sub, entry.value.clone(), value)?,
                     AssignOp::MulAssign => eval_binary(BinaryOp::Mul, entry.value.clone(), value)?,
                     AssignOp::DivAssign => eval_binary(BinaryOp::Div, entry.value.clone(), value)?,
                 };
+                if charge_bytes > 0 {
+                    self.charge_memory(charge_bytes)?;
+                }
                 return Ok(());
             }
         }
@@ -869,7 +960,10 @@ impl Vm {
             VirExpr::Unary { op, expr } => {
                 let v = self.eval_expr(expr)?;
                 match (op, v) {
-                    (UnaryOp::Neg, Value::Int(n)) => Ok(Value::Int(-n)),
+                    (UnaryOp::Neg, Value::Int(n)) => n
+                        .checked_neg()
+                        .map(Value::Int)
+                        .ok_or_else(|| RuntimeError::err("overflow", "Integer negation overflow")),
                     (UnaryOp::Neg, Value::Float(f)) => Ok(Value::Float(-f)),
                     (UnaryOp::Not, other) => Ok(Value::Bool(!other.is_truthy())),
                     _ => Err(RuntimeError::err("type_error", "Invalid unary operand")),
@@ -895,7 +989,11 @@ impl Vm {
                 }
                 let lv = self.eval_expr(left)?;
                 let rv = self.eval_expr(right)?;
-                eval_binary(*op, lv, rv)
+                let out = eval_binary(*op, lv, rv)?;
+                if matches!(op, BinaryOp::Add) && matches!(out, Value::Text(_) | Value::List(_)) {
+                    self.charge_memory(estimate_value_bytes(&out))?;
+                }
+                Ok(out)
             }
             VirExpr::Member { object, field } => {
                 let obj = self.eval_expr(object)?;
@@ -907,7 +1005,14 @@ impl Vm {
                 match (obj, idx) {
                     (Value::List(list), Value::Int(i)) => {
                         let actual = if i < 0 {
-                            (list.len() as i64 + i) as usize
+                            let idx = (list.len() as i128) + (i as i128);
+                            if idx < 0 {
+                                return Err(RuntimeError::err(
+                                    "index_error",
+                                    format!("Index {i} out of bounds (len {})", list.len()),
+                                ));
+                            }
+                            idx as usize
                         } else {
                             i as usize
                         };
@@ -998,6 +1103,52 @@ impl Vm {
             for (_, a) in args {
                 eval_args.push(self.eval_expr(a)?);
             }
+            if matches!(field.as_str(), "replace" | "split" | "join" | "upper" | "lower") {
+                if let (Some(limit), Value::Text(s)) = (self.memory_limit, &obj) {
+                    if field == "replace" {
+                        let from = eval_args.first().map(|a| a.display()).unwrap_or_default();
+                        let to = eval_args.get(1).map(|a| a.display()).unwrap_or_default();
+                        if !from.is_empty() && to.len() > from.len() {
+                            let matches_count = s.matches(&from).count();
+                            let projected = s
+                                .len()
+                                .saturating_add(matches_count.saturating_mul(to.len() - from.len()));
+                            if self.memory_bytes.saturating_add(projected) > limit {
+                                return Err(RuntimeError::err(
+                                    "memory_limit",
+                                    format!("Cell exceeded memory budget ({limit} bytes)"),
+                                ));
+                            }
+                        } else if from.is_empty() {
+                            let projected = s
+                                .len()
+                                .saturating_add((s.chars().count() + 1).saturating_mul(to.len()));
+                            if self.memory_bytes.saturating_add(projected) > limit {
+                                return Err(RuntimeError::err(
+                                    "memory_limit",
+                                    format!("Cell exceeded memory budget ({limit} bytes)"),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let (Some(limit), Value::List(list)) = (self.memory_limit, &obj) {
+                    if field == "join" {
+                        let sep_len = eval_args.first().map(|a| a.display().len()).unwrap_or(0);
+                        let items_bytes: usize = list.iter().map(estimate_value_bytes).sum();
+                        let projected = items_bytes.saturating_add(list.len().saturating_mul(sep_len));
+                        if self.memory_bytes.saturating_add(projected) > limit {
+                            return Err(RuntimeError::err(
+                                "memory_limit",
+                                format!("Cell exceeded memory budget ({limit} bytes)"),
+                            ));
+                        }
+                    }
+                }
+                let res = call_method(obj, field, &eval_args)?;
+                self.charge_memory(estimate_value_bytes(&res))?;
+                return Ok(res);
+            }
             return call_method(obj, field, &eval_args);
         }
 
@@ -1062,7 +1213,22 @@ impl Vm {
                         [Value::Int(s), Value::Int(e)] => (*s, *e),
                         _ => return Err(RuntimeError::err("type_error", "`range` expects 1 or 2 Int arguments")),
                     };
-                    let list = (start..end).map(Value::Int).collect();
+                    let len_i128 = (end as i128).saturating_sub(start as i128).max(0);
+                    if len_i128 > MAX_RANGE_LEN as i128 {
+                        return Err(RuntimeError::err(
+                            "memory_limit",
+                            format!("range() length {len_i128} exceeds maximum allowed ({MAX_RANGE_LEN})"),
+                        ));
+                    }
+                    let len = len_i128 as usize;
+                    self.charge_memory(len.saturating_mul(std::mem::size_of::<Value>()))?;
+                    let mut list = Vec::with_capacity(len);
+                    for (idx, i) in (start..end).enumerate() {
+                        if idx & 1023 == 0 {
+                            self.tick()?;
+                        }
+                        list.push(Value::Int(i));
+                    }
                     return Ok(Value::List(list));
                 }
                 "Ok" => {
@@ -1356,7 +1522,10 @@ impl Vm {
                     .map_err(|e| RuntimeError::err("json_error", format!("Invalid JSON: {e}")))
             }
             ("math", "abs") => match args.first() {
-                Some(Value::Int(n)) => Ok(Value::Int(n.abs())),
+                Some(Value::Int(n)) => n
+                    .checked_abs()
+                    .map(Value::Int)
+                    .ok_or_else(|| RuntimeError::err("overflow", "Integer abs overflow")),
                 Some(Value::Float(f)) => Ok(Value::Float(f.abs())),
                 _ => Err(RuntimeError::err("type_error", "`math.abs` expects a number")),
             },
@@ -1450,10 +1619,17 @@ impl Vm {
                     }
                 }
             }
-            let timeout = self
-                .deadline
-                .map(|dl| dl.saturating_duration_since(Instant::now()))
-                .unwrap_or(Duration::from_secs(15));
+            let timeout = match self.deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Err(RuntimeError::Timeout(0));
+                    }
+                    dl.duration_since(now)
+                }
+                None => Duration::from_secs(15),
+            };
+
             let agent = ureq::AgentBuilder::new()
                 .redirects(0)
                 .timeout(timeout)
@@ -1566,6 +1742,13 @@ impl Vm {
                         deadline,
                     );
                     worker.cell_depth = next_cell_depth;
+                    let env_bytes: usize = env_clone
+                        .iter()
+                        .map(|(k, v)| k.len() + estimate_value_bytes(&v.value))
+                        .sum();
+                    if let Err(e) = worker.charge_memory(env_bytes) {
+                        return Err(e);
+                    }
                     worker.scopes = vec![env_clone];
                     worker.exec_block(&body_clone)
                 }));
@@ -1596,11 +1779,17 @@ impl Vm {
                 };
             }
 
+            let mut timed_out_still_running = false;
             let wait_result = match timeout_ms {
                 Some(ms) => match rx.recv_timeout(Duration::from_millis(ms)) {
                     Ok(res) => res,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         cancel.store(true, Ordering::Relaxed);
+                        // Give cooperative cancellation a brief window to finish; if stuck in I/O,
+                        // do not spawn retry replacement threads concurrently.
+                        if rx.recv_timeout(Duration::from_millis(50)).is_err() {
+                            timed_out_still_running = true;
+                        }
                         Err(RuntimeError::Timeout(ms))
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1617,8 +1806,15 @@ impl Vm {
                 Err(err) => {
                     last_kind = err.kind().to_string();
                     last_msg = err.message();
-                    if attempt < max_attempts {
+                    if attempt < max_attempts && !timed_out_still_running {
                         continue;
+                    }
+                    if timed_out_still_running {
+                        return Value::Broken {
+                            kind: last_kind,
+                            message: last_msg,
+                            attempts: attempt,
+                        };
                     }
                 }
             }
@@ -1703,6 +1899,37 @@ fn open_nofollow(path: &std::path::Path, opts: &mut std::fs::OpenOptions) -> std
     opts.open(path)
 }
 
+fn estimate_value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Text(s) => std::mem::size_of::<Value>() + s.len(),
+        Value::List(items) => {
+            std::mem::size_of::<Value>()
+                + items.iter().map(estimate_value_bytes).sum::<usize>()
+        }
+        Value::Map(map) => {
+            std::mem::size_of::<Value>()
+                + map
+                    .iter()
+                    .map(|(k, val)| k.len() + estimate_value_bytes(val))
+                    .sum::<usize>()
+        }
+        Value::Record { fields, .. } => {
+            std::mem::size_of::<Value>()
+                + fields
+                    .iter()
+                    .map(|(k, val)| k.len() + estimate_value_bytes(val))
+                    .sum::<usize>()
+        }
+        Value::Ok(inner) => std::mem::size_of::<Value>() + estimate_value_bytes(inner),
+        Value::Broken { kind, message, .. } => {
+            std::mem::size_of::<Value>() + kind.len() + message.len()
+        }
+        Value::Response { body, .. } => std::mem::size_of::<Value>() + body.len(),
+        Value::Json(j) => std::mem::size_of::<Value>() + j.to_string().len(),
+        _ => std::mem::size_of::<Value>(),
+    }
+}
+
 fn to_f64(v: &Value) -> Result<f64, RuntimeError> {
     match v {
         Value::Int(n) => Ok(*n as f64),
@@ -1747,7 +1974,10 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
         },
         BinaryOp::Div => match (left, right) {
             (Value::Int(_), Value::Int(0)) => Err(RuntimeError::err("div_by_zero", "Division by zero")),
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a / b)),
+            (Value::Int(a), Value::Int(b)) => a
+                .checked_div(b)
+                .map(Value::Int)
+                .ok_or_else(|| RuntimeError::err("overflow", "Integer division overflow")),
             (a, b) => {
                 let d = to_f64(&b)?;
                 if d == 0.0 {
@@ -1758,7 +1988,10 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
         },
         BinaryOp::Mod => match (left, right) {
             (Value::Int(_), Value::Int(0)) => Err(RuntimeError::err("div_by_zero", "Modulo by zero")),
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a % b)),
+            (Value::Int(a), Value::Int(b)) => a
+                .checked_rem(b)
+                .map(Value::Int)
+                .ok_or_else(|| RuntimeError::err("overflow", "Integer modulo overflow")),
             (a, b) => Ok(Value::Float(to_f64(&a)? % to_f64(&b)?)),
         },
         BinaryOp::Eq | BinaryOp::Is => Ok(Value::Bool(left.equals(&right))),

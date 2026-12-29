@@ -199,18 +199,20 @@ fn compile_file_with_options(
         }
         for item in &unit.program.items {
             if let crate::ast::Item::Import { module, span } = item {
-                if !module.contains('/') && !module.contains('\\') && !module.ends_with(".vd") {
-                    if manifest.dependency_policy(module)?.is_none() {
-                        unit.diagnostics.push(Diagnostic::error(
-                            "E0402",
-                            format!("Undeclared dependency import '{module}'"),
-                            &unit.file,
-                            *span,
-                            format!("Module '{module}' is not declared under [dependencies] in vard.toml."),
-                            format!("Add `{module} = {{ version = \"0.1.0\", allow = [] }}` via `vard add {module}`."),
-                        ));
-                        unit.vir = None;
-                    }
+                if !module.contains('/')
+                    && !module.contains('\\')
+                    && !module.ends_with(".vd")
+                    && manifest.dependency_policy(module)?.is_none()
+                {
+                    unit.diagnostics.push(Diagnostic::error(
+                        "E0402",
+                        format!("Undeclared dependency import '{module}'"),
+                        &unit.file,
+                        *span,
+                        format!("Module '{module}' is not declared under [dependencies] in vard.toml."),
+                        format!("Add `{module} = {{ version = \"0.1.0\", allow = [] }}` via `vard add {module}`."),
+                    ));
+                    unit.vir = None;
                 }
             }
         }
@@ -517,11 +519,28 @@ fn cmd_test(path: &Path, allow_all: bool) -> i32 {
             continue;
         };
 
-        match runtime::run_captured(&vir_prog, &unit.policy) {
-            Ok(out) => {
+        let res = runtime::run_captured_isolated(&vir_prog, &unit.policy);
+        match res.outcome {
+            Ok(runtime::Value::Broken {
+                kind,
+                message,
+                attempts,
+            }) => {
+                eprintln!(
+                    "\x1b[38;2;239;68;68m✗\x1b[0m {} — unhandled cell Broken [{kind}] {message} (attempts: {attempts})",
+                    file.display()
+                );
+                if !res.stdout.is_empty() {
+                    for line in res.stdout.lines() {
+                        eprintln!("    {line}");
+                    }
+                }
+                failed += 1;
+            }
+            Ok(_) => {
                 println!("\x1b[38;2;16;185;129m✓\x1b[0m {}", file.display());
-                if !out.stdout.is_empty() {
-                    for line in out.stdout.lines() {
+                if !res.stdout.is_empty() {
+                    for line in res.stdout.lines() {
                         println!("    {line}");
                     }
                 }
@@ -534,6 +553,16 @@ fn cmd_test(path: &Path, allow_all: bool) -> i32 {
                     err.kind(),
                     err.message()
                 );
+                if !res.stdout.is_empty() {
+                    for line in res.stdout.lines() {
+                        eprintln!("    {line}");
+                    }
+                }
+                if !res.stderr.is_empty() {
+                    for line in res.stderr.lines() {
+                        eprintln!("    {line}");
+                    }
+                }
                 failed += 1;
             }
         }

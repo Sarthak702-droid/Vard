@@ -141,13 +141,16 @@ pub fn check_with_policy(
     }
 }
 
+type FieldList = Vec<(String, Ty)>;
+type ChoiceVariants = Vec<(String, FieldList)>;
+
 struct Checker {
     file: String,
     policy: CapabilityPolicy,
-    records: HashMap<String, Vec<(String, Ty)>>,
-    choices: HashMap<String, Vec<(String, Vec<(String, Ty)>)>>,
+    records: HashMap<String, FieldList>,
+    choices: HashMap<String, ChoiceVariants>,
     /// variant_name -> (choice_name, fields)
-    variants: HashMap<String, (String, Vec<(String, Ty)>)>,
+    variants: HashMap<String, (String, FieldList)>,
     functions: HashMap<String, FnSig>,
     scopes: Vec<HashMap<String, Binding>>,
     cap_stack: Vec<CapContext>,

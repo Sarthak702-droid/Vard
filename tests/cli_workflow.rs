@@ -127,3 +127,91 @@ fn cli_fmt_normalizes_tabs_and_trailing_whitespace() {
     let formatted = std::fs::read_to_string(&f).unwrap();
     assert_eq!(formatted, "fn add(a: Int, b: Int) -> Int:\n    return a + b\n");
 }
+
+#[test]
+fn cli_test_isolates_uncaught_panics_and_continues_suite() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tests_dir = tmp.path().join("tests");
+    std::fs::create_dir_all(&tests_dir).unwrap();
+    std::fs::write(
+        tmp.path().join("vard.toml"),
+        "[package]\nname = \"iso_demo\"\nversion = \"0.1.0\"\n[capabilities]\nallow = []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tests_dir.join("01_panic.vd"),
+        "fn main():\n    terminal.print(\"before panic\")\n    sys.panic(\"boom outside cell\")\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tests_dir.join("02_ok.vd"),
+        "fn main():\n    terminal.print(\"still ran\")\n",
+    )
+    .unwrap();
+
+    let out = Command::new(vard_bin())
+        .args(["test", tests_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "suite must fail when one test panics");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("boom outside cell"),
+        "expected panic message in stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("before panic"),
+        "expected pre-panic stdout in stderr, got: {stderr}"
+    );
+    assert!(
+        stdout.contains("02_ok.vd") && stdout.contains("still ran"),
+        "second test should still execute and pass, got stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("1 passed, 1 failed."),
+        "unexpected summary: {stdout}"
+    );
+}
+
+#[test]
+fn cli_test_fails_on_unhandled_broken_cell_but_passes_when_handled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tests_dir = tmp.path().join("tests");
+    std::fs::create_dir_all(&tests_dir).unwrap();
+    std::fs::write(
+        tmp.path().join("vard.toml"),
+        "[package]\nname = \"broken_demo\"\nversion = \"0.1.0\"\n[capabilities]\nallow = []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tests_dir.join("01_unhandled_broken.vd"),
+        "fn main():\n    cell allow []:\n        sys.panic(\"cell exploded\")\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tests_dir.join("02_handled_broken.vd"),
+        "fn main():\n    res = cell allow []:\n        sys.panic(\"expected failure\")\n    when res:\n        Ok(_):\n            sys.panic(\"should have failed\")\n        Broken(err):\n            terminal.print(\"caught {err.kind}\")\n",
+    )
+    .unwrap();
+
+    let out = Command::new(vard_bin())
+        .args(["test", tests_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "unhandled Broken return must fail");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unhandled cell Broken") && stderr.contains("cell exploded"),
+        "expected unhandled Broken failure, got stderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("02_handled_broken.vd") && stdout.contains("caught panic"),
+        "handled Broken test should pass, got stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("1 passed, 1 failed."),
+        "unexpected summary: {stdout}"
+    );
+}
