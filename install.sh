@@ -15,7 +15,7 @@ BIN_DIR="$VARD_HOME/bin"
 REPO="${VARD_REPO:-Sarthak702-droid/Vard}"
 VERSION="${VARD_VERSION:-latest}"
 NO_MODIFY_PATH="${VARD_NO_MODIFY_PATH:-0}"
-FROM_SOURCE="${VARD_BUILD_FROM_SOURCE:-0}"
+FROM_SOURCE=0
 UNINSTALL=0
 
 usage() {
@@ -35,7 +35,6 @@ Environment variables:
   VARD_VERSION          Release tag to install (default: latest)
   VARD_REPO             GitHub repo slug (default: Sarthak702-droid/Vard)
   VARD_NO_MODIFY_PATH   Set to 1 to skip modifying shell profile files
-  VARD_BUILD_FROM_SOURCE Set to 1 to allow building from local source
 EOF
 }
 
@@ -142,7 +141,7 @@ build_from_source() {
   echo "Building Vard from local source with cargo..."
   cargo build --release --locked --bin vard
   cp "target/release/vard" "$BIN_DIR/vard.tmp"
-  chmod 0755 "$BIN_DIR/vard.tmp"
+  chmod +x "$BIN_DIR/vard.tmp"
   mv -f "$BIN_DIR/vard.tmp" "$BIN_DIR/vard"
 }
 
@@ -197,7 +196,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-if [ "$FROM_SOURCE" = "1" ]; then
+if [ "$FROM_SOURCE" -eq 1 ]; then
   if ! is_local_vard_repo; then
     echo "error: --from-source must be run from the root of a Vard repository checkout." >&2
     exit 1
@@ -260,9 +259,12 @@ else
     cp "$EXTRACTED_BIN" "$BIN_DIR/vard.tmp"
     chmod 0755 "$BIN_DIR/vard.tmp"
     mv -f "$BIN_DIR/vard.tmp" "$BIN_DIR/vard"
+  elif is_local_vard_repo && command -v cargo >/dev/null 2>&1; then
+    echo "Prebuilt release not found at $ARCHIVE_URL; building from local source instead."
+    build_from_source
   else
     echo "error: Could not download prebuilt release from $ARCHIVE_URL." >&2
-    echo "Refusing to silently build from a local checkout; pass --from-source or set VARD_BUILD_FROM_SOURCE=1 in a trusted checkout, or install with Cargo:" >&2
+    echo "If no GitHub release has been published yet, install from source with Cargo:" >&2
     echo "  cargo install --git https://github.com/$REPO.git --locked" >&2
     exit 1
   fi
