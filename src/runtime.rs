@@ -8,6 +8,7 @@ const MAX_CELL_DEPTH: usize = 8;
 const MAX_ACTIVE_CELL_THREADS: usize = 32;
 const MAX_REDIRECTS: usize = 5;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FILE_READ_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_CELL_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -547,18 +548,34 @@ impl Vm {
         Ok(())
     }
 
-    fn check_path_capability(&self, cap: Capability, path: &str) -> Result<(), RuntimeError> {
+    fn check_path_capability(&self, cap: Capability, path: &str) -> Result<std::path::PathBuf, RuntimeError> {
         self.check_capability(cap, None)?;
-        if !self.policy.permits_path(cap, path) {
-            return Err(RuntimeError::err(
-                "path_denied",
-                format!(
-                    "Path '{path}' denied by scoped '{}' policy in vard.toml",
-                    cap.as_str()
-                ),
-            ));
-        }
-        Ok(())
+        self.policy
+            .resolve_permitted_path(cap, path)
+            .ok_or_else(|| {
+                RuntimeError::err(
+                    "path_denied",
+                    format!(
+                        "Path '{path}' denied by scoped '{}' policy in vard.toml",
+                        cap.as_str()
+                    ),
+                )
+            })
+    }
+
+    fn check_delete_path_capability(&self, cap: Capability, path: &str) -> Result<std::path::PathBuf, RuntimeError> {
+        self.check_capability(cap, None)?;
+        self.policy
+            .resolve_permitted_delete_path(cap, path)
+            .ok_or_else(|| {
+                RuntimeError::err(
+                    "path_denied",
+                    format!(
+                        "Path '{path}' denied by scoped '{}' policy in vard.toml",
+                        cap.as_str()
+                    ),
+                )
+            })
     }
 
     fn snapshot_env(&self) -> HashMap<String, VarEntry> {
@@ -1234,20 +1251,44 @@ impl Vm {
             }
             ("files", "read") => {
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
-                self.check_path_capability(Capability::FilesRead, &path)?;
-                std::fs::read_to_string(&path)
+                let resolved = self.check_path_capability(Capability::FilesRead, &path)?;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.read(true);
+                let f = open_nofollow(&resolved, &mut opts)
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to read '{path}': {e}")))?;
+                let meta = f
+                    .metadata()
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to stat '{path}': {e}")))?;
+                if !meta.is_file() {
+                    return Err(RuntimeError::err(
+                        "io_error",
+                        format!("Refusing to read non-regular file '{path}'"),
+                    ));
+                }
+                let mut buf = Vec::new();
+                f.take((MAX_FILE_READ_BYTES + 1) as u64)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to read '{path}': {e}")))?;
+                if buf.len() > MAX_FILE_READ_BYTES {
+                    return Err(RuntimeError::err(
+                        "memory_limit",
+                        format!("File '{path}' exceeded maximum read size ({MAX_FILE_READ_BYTES} bytes)"),
+                    ));
+                }
+                self.charge_memory(buf.len())?;
+                String::from_utf8(buf)
                     .map(Value::Text)
-                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to read '{path}': {e}")))
+                    .map_err(|e| RuntimeError::err("io_error", format!("File '{path}' is not valid UTF-8: {e}")))
             }
             ("files", "exists") => {
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
-                self.check_path_capability(Capability::FilesRead, &path)?;
-                Ok(Value::Bool(std::path::Path::new(&path).exists()))
+                let resolved = self.check_path_capability(Capability::FilesRead, &path)?;
+                Ok(Value::Bool(resolved.exists()))
             }
             ("files", "list") => {
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
-                self.check_path_capability(Capability::FilesRead, &path)?;
-                let entries = std::fs::read_dir(&path)
+                let resolved = self.check_path_capability(Capability::FilesRead, &path)?;
+                let entries = std::fs::read_dir(&resolved)
                     .map_err(|e| RuntimeError::err("io_error", format!("Failed to list '{path}': {e}")))?;
                 let mut names = Vec::new();
                 for entry in entries.flatten() {
@@ -1260,20 +1301,23 @@ impl Vm {
             }
             ("files", "write") => {
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
-                self.check_path_capability(Capability::FilesWrite, &path)?;
+                let resolved = self.check_path_capability(Capability::FilesWrite, &path)?;
                 let content = args.get(1).map(|a| a.display()).unwrap_or_default();
-                std::fs::write(&path, content)
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create(true).truncate(true);
+                let mut f = open_nofollow(&resolved, &mut opts)
+                    .map_err(|e| RuntimeError::err("io_error", format!("Failed to write '{path}': {e}")))?;
+                f.write_all(content.as_bytes())
                     .map(|_| Value::Unit)
                     .map_err(|e| RuntimeError::err("io_error", format!("Failed to write '{path}': {e}")))
             }
             ("files", "append") => {
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
-                self.check_path_capability(Capability::FilesWrite, &path)?;
+                let resolved = self.check_path_capability(Capability::FilesWrite, &path)?;
                 let content = args.get(1).map(|a| a.display()).unwrap_or_default();
-                let mut f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
+                let mut opts = std::fs::OpenOptions::new();
+                opts.create(true).append(true);
+                let mut f = open_nofollow(&resolved, &mut opts)
                     .map_err(|e| RuntimeError::err("io_error", format!("Failed to open '{path}': {e}")))?;
                 f.write_all(content.as_bytes())
                     .map(|_| Value::Unit)
@@ -1281,8 +1325,8 @@ impl Vm {
             }
             ("files", "delete") => {
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
-                self.check_path_capability(Capability::FilesWrite, &path)?;
-                std::fs::remove_file(&path)
+                let resolved = self.check_delete_path_capability(Capability::FilesWrite, &path)?;
+                std::fs::remove_file(&resolved)
                     .map(|_| Value::Unit)
                     .map_err(|e| RuntimeError::err("io_error", format!("Failed to delete '{path}': {e}")))
             }
@@ -1615,6 +1659,48 @@ fn int_eq_float(i: i64, f: f64) -> bool {
         return false;
     }
     (f as i64) == i
+}
+
+fn open_nofollow(path: &std::path::Path, opts: &mut std::fs::OpenOptions) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "loongarch64",
+                target_arch = "s390x",
+                target_arch = "mips",
+                target_arch = "mips64"
+            )
+        ))]
+        opts.custom_flags(0x20000); // O_NOFOLLOW on x86/riscv/loongarch/s390x/mips Linux/Android
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "sparc64"
+            )
+        ))]
+        opts.custom_flags(0x8000); // O_NOFOLLOW on arm/aarch64/ppc/sparc64 Linux/Android
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        opts.custom_flags(0x0100); // O_NOFOLLOW on Darwin/BSD
+    }
+    opts.open(path)
 }
 
 fn to_f64(v: &Value) -> Result<f64, RuntimeError> {

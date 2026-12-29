@@ -183,7 +183,7 @@ fn compile_file_with_options(
 
     let found_manifest = Manifest::find_upward(path)?;
     let policy = match &found_manifest {
-        Some((_, manifest)) => manifest.policy()?,
+        Some((manifest_path, manifest)) => manifest.policy_at(manifest_path.parent())?,
         None if allow_all_without_manifest => CapabilityPolicy::unrestricted(),
         None => CapabilityPolicy::from_allow_list(&[])?,
     };
