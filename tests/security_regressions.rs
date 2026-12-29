@@ -354,6 +354,7 @@ fn p0_16_attenuates_nested_cell_and_enforces_fn_caps_at_runtime() {
     env_cap.insert(Capability::Env);
 
     let program = VirProgram {
+        imports: vec![],
         records: vec![],
         choices: vec![],
         functions: vec![sneaky_fn],

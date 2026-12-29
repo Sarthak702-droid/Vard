@@ -7,6 +7,8 @@ pub struct VirProgram {
     pub records: Vec<VirRecord>,
     pub choices: Vec<VirChoice>,
     pub functions: Vec<VirFn>,
+    #[serde(default)]
+    pub imports: Vec<String>,
     pub top_level: Vec<VirStmt>,
     pub stats: VirStats,
 }
@@ -157,6 +159,7 @@ pub fn lower(program: &Program) -> VirProgram {
     let mut records = Vec::new();
     let mut choices = Vec::new();
     let mut functions = Vec::new();
+    let mut imports = Vec::new();
     let mut raw_top = Vec::new();
 
     for item in &program.items {
@@ -215,7 +218,7 @@ pub fn lower(program: &Program) -> VirProgram {
                     body,
                 });
             }
-            Item::Import { .. } => {}
+            Item::Import { module, .. } => imports.push(module.clone()),
             Item::Stmt(s) => raw_top.push(s.clone()),
         }
     }
@@ -226,6 +229,7 @@ pub fn lower(program: &Program) -> VirProgram {
         records,
         choices,
         functions,
+        imports,
         top_level,
         stats: ctx.stats,
     }
