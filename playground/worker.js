@@ -108,6 +108,7 @@ function analyzeStatic(src) {
 
   return {
     mode: "static",
+    ok: diags.length === 0,
     capabilities: Array.from(detected),
     diagnostics: diags,
   };
@@ -115,6 +116,7 @@ function analyzeStatic(src) {
 
 let wasmInstance = null;
 let wasmReady = false;
+let wasmCanRun = false;
 
 async function initWasm() {
   try {
@@ -130,16 +132,17 @@ async function initWasm() {
     ) {
       wasmInstance = instance;
       wasmReady = true;
+      wasmCanRun = typeof instance.exports.vard_run_json === "function";
       return true;
     }
   } catch (_) {
-    // Graceful fallback to static analyzer when vard.wasm is not built.
+    // Graceful fallback to static analyzer when vard.wasm is not available.
   }
   return false;
 }
 
 const initPromise = initWasm().then((ok) => {
-  self.postMessage({ type: "ready", wasm: ok });
+  self.postMessage({ type: "ready", wasm: ok, canRun: wasmCanRun });
   return ok;
 });
 
@@ -161,7 +164,9 @@ function callWasmJson(fnName, input) {
     throw new Error("vard_alloc failed (out of memory).");
   }
   try {
-    new Uint8Array(exp.memory.buffer, inPtr, srcBytes.length).set(srcBytes);
+    if (srcBytes.length > 0) {
+      new Uint8Array(exp.memory.buffer, inPtr, srcBytes.length).set(srcBytes);
+    }
     const outPtr = exp[fnName](inPtr, srcBytes.length);
     if (!outPtr) {
       throw new Error(`${fnName} returned null pointer.`);
@@ -180,17 +185,48 @@ function callWasmJson(fnName, input) {
 
 self.addEventListener("message", async (ev) => {
   const msg = ev.data || {};
-  if (msg.type !== "check") return;
+  if (msg.type !== "check" && msg.type !== "run") return;
   await initPromise;
   const reqId = msg.id;
   const source = typeof msg.source === "string" ? msg.source : "";
   try {
+    if (msg.type === "run") {
+      if (!wasmReady || !wasmCanRun || !wasmInstance) {
+        self.postMessage({
+          type: "error",
+          id: reqId,
+          message:
+            "Browser WASM runtime not loaded. Run `playground/build_wasm.sh` and serve over HTTP.",
+        });
+        return;
+      }
+      const result = callWasmJson("vard_run_json", source);
+      self.postMessage({
+        type: "run_result",
+        id: reqId,
+        mode: "wasm",
+        ok: Boolean(result.ok),
+        capabilities: Array.isArray(result.capabilities)
+          ? result.capabilities
+          : [],
+        diagnostics: Array.isArray(result.diagnostics)
+          ? result.diagnostics
+          : [],
+        stdout: typeof result.stdout === "string" ? result.stdout : "",
+        stderr: typeof result.stderr === "string" ? result.stderr : "",
+        value: result.value ?? null,
+        error: result.error ?? null,
+      });
+      return;
+    }
+
     if (wasmReady && wasmInstance) {
       const result = callWasmJson("vard_check_json", source);
       self.postMessage({
         type: "result",
         id: reqId,
         mode: "wasm",
+        ok: Boolean(result.ok),
         capabilities: Array.isArray(result.capabilities)
           ? result.capabilities
           : analyzeStatic(source).capabilities,

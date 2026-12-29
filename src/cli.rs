@@ -655,8 +655,17 @@ fn collect_recursive(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_UPGRADE_METADATA_BYTES: usize = 1024 * 1024;
 
+#[cfg(target_arch = "wasm32")]
+fn cmd_upgrade() -> i32 {
+    let current = env!("CARGO_PKG_VERSION");
+    println!("Current version: vard v{current} (upgrade check unavailable on wasm32)");
+    0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn cmd_upgrade() -> i32 {
     use std::io::Read;
 

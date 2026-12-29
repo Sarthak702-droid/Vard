@@ -1,24 +1,36 @@
 use crate::ast::{AssignOp, BinaryOp, Capability, PatternKind, UnaryOp};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::manifest::{extract_url_host, is_restricted_ip, parse_http_url, CapabilityPolicy};
+#[cfg(target_arch = "wasm32")]
+use crate::manifest::{extract_url_host, CapabilityPolicy};
 use crate::vir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 const MAX_CALL_DEPTH: usize = 128;
 const MAX_CELL_DEPTH: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_ACTIVE_CELL_THREADS: usize = 32;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_REDIRECTS: usize = 5;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FILE_READ_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_CELL_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 const MAX_RANGE_LEN: usize = 1_000_000;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicUsize;
 
+#[cfg(not(target_arch = "wasm32"))]
 static ACTIVE_CELL_THREADS: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(not(target_arch = "wasm32"))]
 struct CellThreadGuard;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl CellThreadGuard {
     fn try_acquire() -> Option<Self> {
         let mut current = ACTIVE_CELL_THREADS.load(Ordering::Relaxed);
@@ -39,20 +51,32 @@ impl CellThreadGuard {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for CellThreadGuard {
     fn drop(&mut self) {
         ACTIVE_CELL_THREADS.fetch_sub(1, Ordering::AcqRel);
     }
 }
-use std::sync::{mpsc, Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_arch = "wasm32"))]
+type Deadline = Instant;
+#[cfg(target_arch = "wasm32")]
+type Deadline = ();
+
+#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static IN_VARD_CELL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static CELL_HOOK_INIT: std::sync::Once = std::sync::Once::new();
 
+#[cfg(not(target_arch = "wasm32"))]
 fn ensure_cell_panic_hook() {
     CELL_HOOK_INIT.call_once(|| {
         let prev = std::panic::take_hook();
@@ -396,6 +420,32 @@ pub fn run_captured(
 /// Executes a program in an isolated OS thread with panic containment and
 /// buffered stdio capture (used by `vard test` so an uncaught `sys.panic`
 /// outside a `cell` fails only that test file instead of aborting the suite).
+#[cfg(target_arch = "wasm32")]
+pub fn run_captured_isolated(
+    program: &VirProgram,
+    policy: &CapabilityPolicy,
+) -> IsolatedRunResult {
+    let (sink, stdout, stderr) = OutputSink::buffered();
+    let mut vm = Vm::new(
+        Arc::new(program.clone()),
+        Arc::new(policy.clone()),
+        sink,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        None,
+    );
+    let outcome = vm.execute_program();
+    let out = stdout.lock().map(|s| s.clone()).unwrap_or_default();
+    let err = stderr.lock().map(|s| s.clone()).unwrap_or_default();
+    IsolatedRunResult {
+        outcome,
+        stdout: out,
+        stderr: err,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run_captured_isolated(
     program: &VirProgram,
     policy: &CapabilityPolicy,
@@ -487,7 +537,7 @@ struct Vm {
     fn_caps: Vec<BTreeSet<Capability>>,
     cancel: Arc<AtomicBool>,
     fuel_remaining: Option<u64>,
-    deadline: Option<Instant>,
+    deadline: Option<Deadline>,
     call_depth: usize,
     cell_depth: usize,
     memory_bytes: usize,
@@ -502,7 +552,7 @@ impl Vm {
         cell_caps: Option<BTreeSet<Capability>>,
         cancel: Arc<AtomicBool>,
         fuel_remaining: Option<u64>,
-        deadline: Option<Instant>,
+        deadline: Option<Deadline>,
     ) -> Self {
         let is_cell = cell_caps.is_some();
         let mut records = HashMap::new();
@@ -555,11 +605,14 @@ impl Vm {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(RuntimeError::Cancelled);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(dl) = self.deadline {
             if Instant::now() >= dl {
                 return Err(RuntimeError::Timeout(0));
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = self.deadline;
         if let Some(ref mut f) = self.fuel_remaining {
             if *f == 0 {
                 return Err(RuntimeError::FuelExhausted);
@@ -1580,22 +1633,38 @@ impl Vm {
                     .first()
                     .map(|a| a.display())
                     .unwrap_or_else(|| "explicit panic".to_string());
-                panic!("{msg}");
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    panic!("{msg}");
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    Err(RuntimeError::err("panic", msg))
+                }
             }
             ("sys", "sleep") => {
-                let ms = match args.first() {
-                    Some(Value::Int(n)) if *n >= 0 => *n as u64,
-                    _ => 0,
-                };
-                let step = 10u64;
-                let mut elapsed = 0u64;
-                while elapsed < ms {
-                    self.tick()?;
-                    let chunk = (ms - elapsed).min(step);
-                    std::thread::sleep(Duration::from_millis(chunk));
-                    elapsed += chunk;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let ms = match args.first() {
+                        Some(Value::Int(n)) if *n >= 0 => *n as u64,
+                        _ => 0,
+                    };
+                    let step = 10u64;
+                    let mut elapsed = 0u64;
+                    while elapsed < ms {
+                        self.tick()?;
+                        let chunk = (ms - elapsed).min(step);
+                        std::thread::sleep(Duration::from_millis(chunk));
+                        elapsed += chunk;
+                    }
+                    Ok(Value::Unit)
                 }
-                Ok(Value::Unit)
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = args;
+                    self.tick()?;
+                    Ok(Value::Unit)
+                }
             }
             _ => Err(RuntimeError::err(
                 "undefined",
@@ -1606,6 +1675,21 @@ impl Vm {
 
     /// Executes a `cell` inside an isolated OS thread with panic containment,
     /// zero shared mutable state, cooperative cancellation, timeout, fuel, and retry policy.
+    #[cfg(target_arch = "wasm32")]
+    fn http_request(
+        &mut self,
+        _initial_method: &str,
+        initial_url: &str,
+        _initial_body: Option<&str>,
+    ) -> Result<Value, RuntimeError> {
+        self.check_capability(Capability::Net, Some(initial_url))?;
+        Err(RuntimeError::err(
+            "network_unavailable",
+            "HTTP network calls are disabled in the browser WASM sandbox. Run locally with `vard run`.",
+        ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn http_request(
         &mut self,
         initial_method: &str,
@@ -1699,6 +1783,78 @@ impl Vm {
         ))
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn run_cell(
+        &self,
+        allow: &BTreeSet<Capability>,
+        _timeout_ms: Option<u64>,
+        retry: u32,
+        fuel: Option<u64>,
+        body: &[VirStmt],
+    ) -> Value {
+        if self.cell_depth >= MAX_CELL_DEPTH {
+            return Value::Broken {
+                kind: "resource_error".to_string(),
+                message: format!("Maximum cell nesting depth ({MAX_CELL_DEPTH}) exceeded"),
+                attempts: 1,
+            };
+        }
+        let effective_allow: BTreeSet<Capability> = match &self.cell_caps {
+            Some(enclosing) => allow.intersection(enclosing).copied().collect(),
+            None => allow.clone(),
+        };
+        let next_cell_depth = self.cell_depth + 1;
+        let max_attempts = retry.saturating_add(1);
+        let env_snapshot = self.snapshot_env();
+        let mut last_kind = "cell_error".to_string();
+        let mut last_msg = "Unknown cell failure".to_string();
+
+        for attempt in 1..=max_attempts {
+            let mut worker = Vm::new(
+                self.program.clone(),
+                self.policy.clone(),
+                self.sink.clone(),
+                Some(effective_allow.clone()),
+                Arc::new(AtomicBool::new(false)),
+                fuel,
+                None,
+            );
+            worker.cell_depth = next_cell_depth;
+            let env_bytes: usize = env_snapshot
+                .iter()
+                .map(|(k, v)| k.len() + estimate_value_bytes(&v.value))
+                .sum();
+            let outcome = match worker.charge_memory(env_bytes) {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    worker.scopes = vec![env_snapshot.clone()];
+                    match worker.exec_block(body) {
+                        Ok((_val, Flow::Return(rv))) => Ok(rv),
+                        Ok((val, _)) => Ok(val),
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            match outcome {
+                Ok(val) => return Value::Ok(Box::new(val)),
+                Err(err) => {
+                    last_kind = err.kind().to_string();
+                    last_msg = err.message();
+                    if attempt < max_attempts {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        Value::Broken {
+            kind: last_kind,
+            message: last_msg,
+            attempts: max_attempts,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn run_cell(
         &self,
         allow: &BTreeSet<Capability>,
@@ -2318,6 +2474,7 @@ fn match_pattern(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_bounded_body(resp: ureq::Response, max_bytes: usize) -> Result<String, RuntimeError> {
     let mut buf = Vec::new();
     let mut limited = resp.into_reader().take((max_bytes as u64) + 1);
@@ -2334,6 +2491,7 @@ fn read_bounded_body(resp: ureq::Response, max_bytes: usize) -> Result<String, R
         .map_err(|e| RuntimeError::err("network_error", format!("Invalid UTF-8 response: {e}")))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_redirect_url(base: &str, location: &str) -> Result<String, RuntimeError> {
     if location.contains('\\') || location.chars().any(|c| c.is_control()) {
         return Err(RuntimeError::err(
