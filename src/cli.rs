@@ -199,7 +199,7 @@ fn compile_file_with_options(
         }
         for item in &unit.program.items {
             if let crate::ast::Item::Import { module, span } = item {
-                if !module.contains('/') && !module.ends_with(".vd") {
+                if !module.contains('/') && !module.contains('\\') && !module.ends_with(".vd") {
                     if manifest.dependency_policy(module)?.is_none() {
                         unit.diagnostics.push(Diagnostic::error(
                             "E0402",
@@ -592,19 +592,34 @@ fn collect_vd_files(path: &Path) -> Result<Vec<PathBuf>, String> {
         return Err(format!("Path '{}' does not exist.", path.display()));
     }
     let mut files = Vec::new();
-    collect_recursive(path, &mut files)?;
+    let mut visited = std::collections::BTreeSet::new();
+    collect_recursive(path, &mut visited, &mut files)?;
     files.sort();
     Ok(files)
 }
 
-fn collect_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn collect_recursive(
+    dir: &Path,
+    visited: &mut std::collections::BTreeSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(canon) {
+        return Ok(());
+    }
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("Failed to read directory '{}': {e}", dir.display()))?;
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
-            collect_recursive(&p, out)?;
-        } else if p.extension().and_then(|s| s.to_str()) == Some("vd") {
+        if ft.is_dir() {
+            collect_recursive(&p, visited, out)?;
+        } else if ft.is_file() && p.extension().and_then(|s| s.to_str()) == Some("vd") {
             out.push(p);
         }
     }
