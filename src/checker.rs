@@ -353,14 +353,24 @@ impl Checker {
         // Verify `import` declarations against manifest capability policy bounds
         for item in &program.items {
             if let Item::Import { module, span } = item {
-                if module.contains("..") {
+                let has_drive_prefix = module.as_bytes().len() >= 2
+                    && module.as_bytes()[0].is_ascii_alphabetic()
+                    && module.as_bytes()[1] == b':';
+                let unsafe_import = module.is_empty()
+                    || module.contains("..")
+                    || module.starts_with('/')
+                    || module.starts_with('\\')
+                    || module.contains('\\')
+                    || module.contains('\0')
+                    || has_drive_prefix;
+                if unsafe_import {
                     self.diagnostics.push(Diagnostic::error(
                         "E0403",
                         format!("Suspicious import path '{module}'"),
                         &self.file,
                         *span,
-                        "Parent-directory traversal '..' is blocked in module imports.",
-                        "Import dependencies declared in vard.toml or local paths within the project.",
+                        "Absolute paths, drive prefixes, backslashes, and parent-directory traversal '..' are blocked in module imports.",
+                        "Import dependencies declared in vard.toml or relative local paths within the project.",
                     ));
                 }
             }

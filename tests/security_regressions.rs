@@ -735,6 +735,68 @@ fn p0_17_relative_path_finds_parent_manifest() {
 }
 
 #[test]
+fn p1_23_blocks_absolute_and_backslash_imports_and_symlink_cycles() {
+    for bad in ["/etc/passwd", "C:\\Windows\\win.ini", "..\\evil.vd", "sub\\mod.vd"] {
+        let src = format!("import \"{bad}\"\nfn main():\n    terminal.print(\"x\")\n");
+        let unit = compile_source(&src, "bad_imp.vd", &CapabilityPolicy::unrestricted());
+        assert!(
+            unit.diagnostics.iter().any(|d| d.code == "E0403"),
+            "expected E0403 for import '{bad}', got: {:?}",
+            unit.diagnostics
+        );
+    }
+
+    // Symlink cycle must not hang vard check
+    #[cfg(unix)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("ok.vd"), "fn main():\n    terminal.print(\"ok\")\n").unwrap();
+        std::os::unix::fs::symlink(tmp.path(), sub.join("loop")).unwrap();
+        let out = Command::new(vard_bin())
+            .args(["check", tmp.path().to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "symlink cycle should terminate cleanly: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
+fn p1_23_lockfile_canonicalizes_allow_and_detects_source_extra_and_version_drift() {
+    use vard::lockfile::Lockfile;
+    use vard::manifest::Manifest;
+
+    let m1 = Manifest::parse(
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { version = \"1.0.0\", path = \"./a\", allow = [\"net\", \"env\"] }\n",
+    ).unwrap();
+    let m1_reordered = Manifest::parse(
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { version = \"1.0.0\", path = \"./a\", allow = [\"env\", \"net\"] }\n",
+    ).unwrap();
+    let lock = Lockfile::from_manifest(&m1);
+    assert!(lock.verify_against(&m1_reordered).is_empty(), "reordering allow must not cause drift");
+
+    // Changing source path MUST trigger drift
+    let m_src_changed = Manifest::parse(
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[dependencies]\ndep = { version = \"1.0.0\", path = \"./evil\", allow = [\"env\", \"net\"] }\n",
+    ).unwrap();
+    assert!(!lock.verify_against(&m_src_changed).is_empty(), "source path change must trigger drift");
+
+    // Removing dependency MUST flag extra/stale entry in vard.lock
+    let m_removed = Manifest::parse("[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
+    let drifts = lock.verify_against(&m_removed);
+    assert!(drifts.iter().any(|d| d.contains("Extra/stale")));
+
+    // Changing schema version or vard_version MUST trigger drift
+    let mut bad_lock = lock.clone();
+    bad_lock.version = 99;
+    bad_lock.vard_version = "9.9.9".to_string();
+    let vdrifts = bad_lock.verify_against(&m1);
+    assert!(vdrifts.iter().any(|d| d.contains("schema version")));
+    assert!(vdrifts.iter().any(|d| d.contains("vard_version")));
+}
+
+#[test]
 fn p0_19_blocks_dangling_symlink_escape_and_anchors_roots_to_manifest() {
     let tmp = tempfile::tempdir().unwrap();
     let proj = tmp.path().join("proj");

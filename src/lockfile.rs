@@ -24,7 +24,7 @@ impl Lockfile {
     pub fn from_manifest(manifest: &Manifest) -> Self {
         let mut packages = BTreeMap::new();
         for (name, spec) in &manifest.dependencies {
-            let (version, allow, source) = match spec {
+            let (version, mut allow, source) = match spec {
                 DependencySpec::Version(v) => (v.clone(), Vec::new(), None),
                 DependencySpec::Detailed(d) => (
                     d.version.clone().unwrap_or_else(|| "0.1.0".to_string()),
@@ -32,7 +32,10 @@ impl Lockfile {
                     d.path.clone().or_else(|| d.git.clone()),
                 ),
             };
-            let canonical = format!("{name}@{version}|allow={}", allow.join(","));
+            allow.sort();
+            allow.dedup();
+            let src_key = source.as_deref().unwrap_or("");
+            let canonical = format!("{name}@{version}|source={src_key}|allow={}", allow.join(","));
             let digest = sha256_hex(canonical.as_bytes());
             packages.insert(
                 name.clone(),
@@ -99,6 +102,18 @@ impl Lockfile {
     pub fn verify_against(&self, manifest: &Manifest) -> Vec<String> {
         let expected = Self::from_manifest(manifest);
         let mut mismatches = Vec::new();
+        if self.version != expected.version {
+            mismatches.push(format!(
+                "Lockfile schema version mismatch: lock={} expected={}",
+                self.version, expected.version
+            ));
+        }
+        if self.vard_version != expected.vard_version {
+            mismatches.push(format!(
+                "vard_version drift: lock='{}' manifest='{}'",
+                self.vard_version, expected.vard_version
+            ));
+        }
         for (name, exp_pkg) in &expected.packages {
             match self.packages.get(name) {
                 None => mismatches.push(format!("Missing dependency '{name}' in vard.lock")),
@@ -108,6 +123,11 @@ impl Lockfile {
                     short_hash(&exp_pkg.sha256)
                 )),
                 _ => {}
+            }
+        }
+        for name in self.packages.keys() {
+            if !expected.packages.contains_key(name) {
+                mismatches.push(format!("Extra/stale dependency '{name}' in vard.lock"));
             }
         }
         mismatches
