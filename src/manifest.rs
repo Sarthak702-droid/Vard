@@ -266,36 +266,70 @@ impl Manifest {
         }
     }
 
+    pub fn is_elevated_capability_rule(rule: &str) -> bool {
+        let trimmed = rule.trim();
+        if matches!(trimmed, "files.write" | "net" | "env") {
+            return true;
+        }
+        if let Some(host) = trimmed.strip_prefix("net:") {
+            let h = host.trim();
+            return h == "*" || h == "*.*" || h.starts_with("*.");
+        }
+        if let Some(dir) = trimmed
+            .strip_prefix("files.write:")
+            .or_else(|| trimmed.strip_prefix("files.read:"))
+        {
+            let d = dir.trim();
+            let stripped = d.trim_end_matches(['/', '\\']);
+            return d == "/*"
+                || d == "*"
+                || stripped.is_empty()
+                || (stripped.len() == 2
+                    && stripped.as_bytes()[0].is_ascii_alphabetic()
+                    && stripped.as_bytes()[1] == b':')
+                || (trimmed.starts_with("files.write:") && (d == "." || d == ".."));
+        }
+        false
+    }
+
     pub fn format_nutrition_label(name: &str, version: &str, allow: &[String]) -> String {
+        fn fit_chars(text: &str, width: usize) -> String {
+            let count = text.chars().count();
+            if count > width {
+                if width <= 3 {
+                    text.chars().take(width).collect()
+                } else {
+                    let prefix: String = text.chars().take(width - 3).collect();
+                    format!("{prefix}...")
+                }
+            } else {
+                format!("{text}{}", " ".repeat(width - count))
+            }
+        }
+
+        const INNER: usize = 46;
+        let border = "─".repeat(INNER);
+        let title_val = fit_chars(&format!("{name}@{version}"), 18);
+
         let mut out = String::new();
-        out.push_str("┌──────────────────────────────────────────────┐\n");
-        out.push_str(&format!(
-            "│ SECURITY NUTRITION LABEL: {:<18} │\n",
-            format!("{name}@{version}")
-        ));
-        out.push_str("├──────────────────────────────────────────────┤\n");
+        out.push_str(&format!("┌{border}┐\n"));
+        out.push_str(&format!("│ SECURITY NUTRITION LABEL: {title_val} │\n"));
+        out.push_str(&format!("├{border}┤\n"));
         if allow.is_empty() {
-            out.push_str("│ Capabilities : NONE (pure / zero-trust)      │\n");
-            out.push_str("│ Risk Level   : LOW                           │\n");
+            out.push_str(&format!("│ Capabilities : {} │\n", fit_chars("NONE (pure / zero-trust)", 29)));
+            out.push_str(&format!("│ Risk Level   : {} │\n", fit_chars("LOW", 29)));
         } else {
             let joined = allow.join(", ");
-            let display = if joined.len() > 29 {
-                format!("{}...", &joined[..26])
-            } else {
-                joined
-            };
-            out.push_str(&format!("│ Capabilities : {:<29} │\n", display));
-            let risk = if allow
-                .iter()
-                .any(|c| c == "files.write" || c == "net" || c == "env")
-            {
+            let display = fit_chars(&joined, 29);
+            out.push_str(&format!("│ Capabilities : {display} │\n"));
+            let risk = if allow.iter().any(|c| Self::is_elevated_capability_rule(c)) {
                 "ELEVATED"
             } else {
                 "SCOPED"
             };
-            out.push_str(&format!("│ Risk Level   : {:<29} │\n", risk));
+            out.push_str(&format!("│ Risk Level   : {} │\n", fit_chars(risk, 29)));
         }
-        out.push_str("└──────────────────────────────────────────────┘\n");
+        out.push_str(&format!("└{border}┘\n"));
         out
     }
 
