@@ -733,3 +733,84 @@ fn p0_17_relative_path_finds_parent_manifest() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn p1_24_enforces_lexical_scoping_if_scope_and_chained_mutation() {
+    // 1. Chained index/member mutation on mutable bindings
+    let chain_src = r#"
+record Address:
+    city: Text
+record User:
+    name: Text
+    address: Address
+
+fn main():
+    var matrix = [[1, 2], [3, 4]]
+    matrix[0][1] = 42
+    var user = User(name: "Alice", address: Address(city: "LA"))
+    user.address.city = "NYC"
+    var users = [user]
+    users[0].name = "Bob"
+    terminal.print(matrix[0][1], user.address.city, users[0].name)
+"#;
+    let u = compile_source(chain_src, "chain.vd", &CapabilityPolicy::unrestricted());
+    assert!(u.diagnostics.is_empty(), "diags: {:?}", u.diagnostics);
+    let out = runtime::run_captured(u.vir.as_ref().unwrap(), &u.policy).unwrap();
+    assert_eq!(out.stdout.trim(), "42 NYC Bob");
+
+    // 2. Mixed positional-after-named rejected statically
+    let bad_args = "fn f(a: Int, b: Int) -> Int:\n    a + b\nfn main():\n    terminal.print(f(b: 2, 1))\n";
+    let u2 = compile_source(bad_args, "bad_args.vd", &CapabilityPolicy::unrestricted());
+    assert!(u2.diagnostics.iter().any(|d| d.code == "E0201"));
+
+    // 3. If block must not leak local bindings into enclosing scope at runtime
+    let if_src = r#"
+fn main():
+    if true:
+        secret_local = "leaked"
+    t = cell allow []:
+        secret_local
+    terminal.print(t)
+"#;
+    let u3 = compile_source(if_src, "if_scope.vd", &CapabilityPolicy::unrestricted());
+    assert!(u3.diagnostics.iter().any(|d| d.code == "E0302"), "expected E0302: {:?}", u3.diagnostics);
+
+    // 4. Callee must not see caller's local variable (lexical scoping via VIR directly)
+    let vir_prog = vard::vir::VirProgram {
+        records: vec![],
+        choices: vec![],
+        stats: vard::vir::VirStats::default(),
+        imports: vec![],
+        functions: vec![vard::vir::VirFn {
+            name: "read_caller".into(),
+            params: vec![],
+            return_type: None,
+            effect_boundary: std::collections::BTreeSet::new(),
+            body: vec![vard::vir::VirStmt::Return(Some(vard::vir::VirExpr::Var("x".into())))],
+        }],
+        top_level: vec![vard::vir::VirStmt::Expr(vard::vir::VirExpr::Call {
+            callee: Box::new(vard::vir::VirExpr::Var("caller".into())),
+            args: vec![],
+        })],
+    };
+    let mut prog = vir_prog;
+    prog.functions.push(vard::vir::VirFn {
+        name: "caller".into(),
+        params: vec![],
+        return_type: None,
+        effect_boundary: std::collections::BTreeSet::new(),
+        body: vec![
+            vard::vir::VirStmt::Let {
+                mutable: false,
+                name: "x".into(),
+                value: vard::vir::VirExpr::Text("caller_secret".into()),
+            },
+            vard::vir::VirStmt::Return(Some(vard::vir::VirExpr::Call {
+                callee: Box::new(vard::vir::VirExpr::Var("read_caller".into())),
+                args: vec![],
+            })),
+        ],
+    });
+    let res = runtime::run_captured(&prog, &CapabilityPolicy::unrestricted());
+    assert!(res.is_err(), "callee must not read caller local variable x");
+}

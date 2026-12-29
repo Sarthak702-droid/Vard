@@ -616,6 +616,52 @@ impl Vm {
         }
     }
 
+    fn collect_assign_path(
+        &mut self,
+        expr: &VirExpr,
+        steps: &mut Vec<AssignStep>,
+    ) -> Result<String, RuntimeError> {
+        match expr {
+            VirExpr::Var(name) => Ok(name.clone()),
+            VirExpr::Index { object, index } => {
+                let idx = self.eval_expr(index)?;
+                steps.push(AssignStep::Index(idx));
+                self.collect_assign_path(object, steps)
+            }
+            VirExpr::Member { object, field } => {
+                steps.push(AssignStep::Member(field.clone()));
+                self.collect_assign_path(object, steps)
+            }
+            _ => Err(RuntimeError::err(
+                "type_error",
+                "Invalid assignment target",
+            )),
+        }
+    }
+
+    fn assign_nested_var(
+        &mut self,
+        name: &str,
+        steps: &[AssignStep],
+        value: Value,
+    ) -> Result<(), RuntimeError> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(entry) = scope.get_mut(name) {
+                if !entry.mutable {
+                    return Err(RuntimeError::err(
+                        "immutable",
+                        format!("Cannot mutate immutable binding '{name}'"),
+                    ));
+                }
+                return apply_nested_assign(&mut entry.value, steps, value);
+            }
+        }
+        Err(RuntimeError::err(
+            "undefined",
+            format!("Undefined variable '{name}'"),
+        ))
+    }
+
     fn exec_block(&mut self, stmts: &[VirStmt]) -> Result<(Value, Flow), RuntimeError> {
         let mut last = Value::Unit;
         for s in stmts {
@@ -646,15 +692,16 @@ impl Vm {
                         self.assign_var(name, *op, v)?;
                     }
                     VirAssignTarget::Index { object, index } => {
-                        let idx = self.eval_expr(index)?;
-                        if let VirExpr::Var(name) = object {
-                            self.assign_index(name, idx, v)?;
-                        }
+                        let mut steps = vec![AssignStep::Index(self.eval_expr(index)?)];
+                        let root_name = self.collect_assign_path(object, &mut steps)?;
+                        steps.reverse();
+                        self.assign_nested_var(&root_name, &steps, v)?;
                     }
                     VirAssignTarget::Member { object, field } => {
-                        if let VirExpr::Var(name) = object {
-                            self.assign_member(name, field, v)?;
-                        }
+                        let mut steps = vec![AssignStep::Member(field.clone())];
+                        let root_name = self.collect_assign_path(object, &mut steps)?;
+                        steps.reverse();
+                        self.assign_nested_var(&root_name, &steps, v)?;
                     }
                 }
                 Ok((Value::Unit, Flow::None))
@@ -676,15 +723,24 @@ impl Vm {
             } => {
                 let c = self.eval_expr(cond)?;
                 if c.is_truthy() {
-                    return self.exec_block(then_body);
+                    self.scopes.push(HashMap::new());
+                    let res = self.exec_block(then_body);
+                    self.scopes.pop();
+                    return res;
                 }
                 for (ec, eb) in elifs {
                     if self.eval_expr(ec)?.is_truthy() {
-                        return self.exec_block(eb);
+                        self.scopes.push(HashMap::new());
+                        let res = self.exec_block(eb);
+                        self.scopes.pop();
+                        return res;
                     }
                 }
                 if let Some(eb) = else_body {
-                    return self.exec_block(eb);
+                    self.scopes.push(HashMap::new());
+                    let res = self.exec_block(eb);
+                    self.scopes.pop();
+                    return res;
                 }
                 Ok((Value::Unit, Flow::None))
             }
@@ -734,67 +790,6 @@ impl Vm {
                 Ok((v, Flow::None))
             }
         }
-    }
-
-    fn assign_index(&mut self, name: &str, idx: Value, val: Value) -> Result<(), RuntimeError> {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(entry) = scope.get_mut(name) {
-                if !entry.mutable {
-                    return Err(RuntimeError::err(
-                        "immutable",
-                        format!("Cannot mutate index of immutable binding '{name}'"),
-                    ));
-                }
-                match (&mut entry.value, idx) {
-                    (Value::List(list), Value::Int(i)) => {
-                        let i = i as usize;
-                        if i >= list.len() {
-                            return Err(RuntimeError::err(
-                                "index_error",
-                                format!("Index {i} out of bounds for list of length {}", list.len()),
-                            ));
-                        }
-                        list[i] = val;
-                        return Ok(());
-                    }
-                    (Value::Map(map), Value::Text(k)) => {
-                        map.insert(k, val);
-                        return Ok(());
-                    }
-                    _ => {
-                        return Err(RuntimeError::err(
-                            "type_error",
-                            format!("Cannot index-assign into '{name}'"),
-                        ));
-                    }
-                }
-            }
-        }
-        Err(RuntimeError::err(
-            "undefined",
-            format!("Undefined variable '{name}'"),
-        ))
-    }
-
-    fn assign_member(&mut self, name: &str, field: &str, val: Value) -> Result<(), RuntimeError> {
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(entry) = scope.get_mut(name) {
-                if !entry.mutable {
-                    return Err(RuntimeError::err(
-                        "immutable",
-                        format!("Cannot mutate field on immutable binding '{name}'"),
-                    ));
-                }
-                if let Value::Record { fields, .. } = &mut entry.value {
-                    fields.insert(field.to_string(), val);
-                    return Ok(());
-                }
-            }
-        }
-        Err(RuntimeError::err(
-            "type_error",
-            format!("Cannot mutate field '{field}' on '{name}'"),
-        ))
     }
 
     fn eval_expr(&mut self, expr: &VirExpr) -> Result<Value, RuntimeError> {
@@ -1154,21 +1149,52 @@ impl Vm {
             .ok_or_else(|| RuntimeError::err("undefined", format!("Undefined function '{name}'")))?;
 
         let mut arg_vals: Vec<(Option<String>, Value)> = Vec::with_capacity(args.len());
+        let mut seen_named = false;
         for (n, expr) in args {
+            if n.is_some() {
+                seen_named = true;
+            } else if seen_named {
+                return Err(RuntimeError::err(
+                    "arg_error",
+                    format!("Positional argument cannot follow named argument calling '{name}'"),
+                ));
+            }
             arg_vals.push((n.clone(), self.eval_expr(expr)?));
         }
 
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(RuntimeError::err(
+                "stack_overflow",
+                format!("Maximum call depth ({MAX_CALL_DEPTH}) exceeded calling '{name}'"),
+            ));
+        }
+
+        // Isolate callee from caller local frames (keep only global scope[0]).
+        let saved_locals = if self.scopes.len() > 1 {
+            self.scopes.split_off(1)
+        } else {
+            Vec::new()
+        };
+
+        let mut pos_idx = 0usize;
         let mut frame = HashMap::new();
-        for (idx, param) in func.params.iter().enumerate() {
+        for param in &func.params {
             let val = if let Some((_, v)) = arg_vals
                 .iter()
                 .find(|(n, _)| n.as_deref() == Some(param.name.as_str()))
             {
                 v.clone()
-            } else if let Some((None, v)) = arg_vals.get(idx) {
+            } else if let Some((None, v)) = arg_vals.get(pos_idx) {
+                pos_idx += 1;
                 v.clone()
             } else if let Some(def) = &param.default {
-                self.eval_expr(def)?
+                match self.eval_expr(def) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.scopes.extend(saved_locals);
+                        return Err(e);
+                    }
+                }
             } else {
                 Value::None
             };
@@ -1181,18 +1207,13 @@ impl Vm {
             );
         }
 
-        if self.call_depth >= MAX_CALL_DEPTH {
-            return Err(RuntimeError::err(
-                "stack_overflow",
-                format!("Maximum call depth ({MAX_CALL_DEPTH}) exceeded calling '{name}'"),
-            ));
-        }
         self.call_depth += 1;
         self.scopes.push(frame);
         self.fn_caps.push(func.effect_boundary.clone());
         let res = self.exec_block(&func.body);
         self.fn_caps.pop();
         self.scopes.pop();
+        self.scopes.extend(saved_locals);
         self.call_depth -= 1;
 
         let (val, flow) = res?;
@@ -1615,6 +1636,75 @@ fn int_eq_float(i: i64, f: f64) -> bool {
         return false;
     }
     (f as i64) == i
+}
+
+enum AssignStep {
+    Index(Value),
+    Member(String),
+}
+
+fn apply_nested_assign(
+    target: &mut Value,
+    steps: &[AssignStep],
+    value: Value,
+) -> Result<(), RuntimeError> {
+    let Some((first, rest)) = steps.split_first() else {
+        *target = value;
+        return Ok(());
+    };
+    match (target, first) {
+        (Value::List(list), AssignStep::Index(Value::Int(i))) => {
+            let actual = if *i < 0 {
+                let idx = (list.len() as i128) + (*i as i128);
+                if idx < 0 {
+                    return Err(RuntimeError::err("index_error", "Index out of bounds"));
+                }
+                idx as usize
+            } else {
+                *i as usize
+            };
+            let len = list.len();
+            let slot = list.get_mut(actual).ok_or_else(|| {
+                RuntimeError::err("index_error", format!("Index {i} out of bounds (len {len})"))
+            })?;
+            apply_nested_assign(slot, rest, value)
+        }
+        (Value::Map(map), AssignStep::Index(key)) => {
+            let k = key.display();
+            if rest.is_empty() {
+                map.insert(k, value);
+                Ok(())
+            } else {
+                let slot = map.get_mut(&k).ok_or_else(|| {
+                    RuntimeError::err("index_error", format!("Map key '{k}' not found"))
+                })?;
+                apply_nested_assign(slot, rest, value)
+            }
+        }
+        (Value::Record { fields, .. }, AssignStep::Member(field)) => {
+            if rest.is_empty() {
+                fields.insert(field.clone(), value);
+                Ok(())
+            } else {
+                let slot = fields.get_mut(field).ok_or_else(|| {
+                    RuntimeError::err("field_error", format!("Record has no field '{field}'"))
+                })?;
+                apply_nested_assign(slot, rest, value)
+            }
+        }
+        (Value::Map(map), AssignStep::Member(field)) => {
+            if rest.is_empty() {
+                map.insert(field.clone(), value);
+                Ok(())
+            } else {
+                let slot = map.get_mut(field).ok_or_else(|| {
+                    RuntimeError::err("field_error", format!("Map has no key '{field}'"))
+                })?;
+                apply_nested_assign(slot, rest, value)
+            }
+        }
+        _ => Err(RuntimeError::err("type_error", "Invalid nested assignment target")),
+    }
 }
 
 fn to_f64(v: &Value) -> Result<f64, RuntimeError> {

@@ -1169,6 +1169,21 @@ impl Checker {
     }
 
     fn check_call(&mut self, callee: &Expr, args: &[CallArg], span: Span) -> Ty {
+        let mut seen_named = false;
+        for arg in args {
+            if arg.name.is_some() {
+                seen_named = true;
+            } else if seen_named {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0201",
+                    "Positional argument after named argument",
+                    &self.file,
+                    arg.value.span,
+                    "Positional arguments must appear before named arguments.",
+                    "Move positional arguments before named arguments or name all trailing arguments.",
+                ));
+            }
+        }
         // Module function call: `net.get(...)`, `files.read(...)`, `terminal.print(...)`, etc.
         if let ExprKind::Member { object, field } = &callee.kind {
             if let ExprKind::Ident(ns) = &object.kind {
