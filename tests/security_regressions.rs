@@ -517,18 +517,19 @@ fn p0_18_blocks_uppercase_scheme_redirect_ssrf() {
             let mut buf = [0u8; 512];
             let _ = s.read(&mut buf);
             let resp = format!(
-                "HTTP/1.1 302 Found\r\nLocation: HTTP://127.0.0.1:{secret_port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 302 Found\r\nLocation: HTTP://localhost:{secret_port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             let _ = s.write_all(resp.as_bytes());
         }
     });
 
-    // Only localhost allowed; uppercase HTTP:// redirect to 127.0.0.1 must be blocked.
-    let policy = CapabilityPolicy::from_allow_list(&["net:localhost".to_string()]).unwrap();
+    // Only 127.0.0.1 allowed; dial it directly to avoid Windows IPv6 localhost timeout.
+    // Uppercase HTTP:// redirect to localhost must be blocked.
+    let policy = CapabilityPolicy::from_allow_list(&["net:127.0.0.1".to_string()]).unwrap();
     let src = format!(
         r#"
 fn fetch() -> Text needs net:
-    net.get("http://localhost:{redir_port}/start").text
+    net.get("http://127.0.0.1:{redir_port}/start").text
 fn main():
     t = cell allow [net], timeout 5s:
         fetch()
