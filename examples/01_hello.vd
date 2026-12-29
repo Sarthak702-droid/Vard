@@ -1,0 +1,5 @@
+# 01 — Hello, Vard!
+fn main():
+    name = "Vard"
+    terminal.print("Hello, {name}!")
+    terminal.print("Zero-trust, fault-isolated programming that feels like wearing glasses.")

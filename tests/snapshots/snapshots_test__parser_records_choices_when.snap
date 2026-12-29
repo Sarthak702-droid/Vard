@@ -1,0 +1,183 @@
+---
+source: tests/snapshots_test.rs
+expression: program
+---
+items:
+  - RecordDecl:
+      name: User
+      fields:
+        - name: id
+          type_ann:
+            Named: Int
+          span:
+            start: 18
+            end: 25
+        - name: username
+          type_ann:
+            Named: Text
+          span:
+            start: 30
+            end: 44
+        - name: email
+          type_ann:
+            Optional:
+              Named: Text
+          span:
+            start: 49
+            end: 61
+      span:
+        start: 1
+        end: 63
+  - ChoiceDecl:
+      name: PaymentStatus
+      variants:
+        - name: Pending
+          fields: []
+          span:
+            start: 89
+            end: 96
+        - name: Paid
+          fields:
+            - name: receipt_id
+              type_ann:
+                Named: Text
+              span:
+                start: 106
+                end: 122
+          span:
+            start: 101
+            end: 123
+        - name: Failed
+          fields:
+            - name: reason
+              type_ann:
+                Named: Text
+              span:
+                start: 135
+                end: 147
+          span:
+            start: 128
+            end: 148
+      span:
+        start: 63
+        end: 150
+  - FnDecl:
+      name: process_payment
+      params:
+        - name: status
+          type_ann:
+            Named: PaymentStatus
+          default: ~
+          span:
+            start: 169
+            end: 190
+      return_type:
+        Named: Text
+      needs: []
+      body:
+        - kind:
+            Expr:
+              kind:
+                When:
+                  subject:
+                    kind:
+                      Ident: status
+                    span:
+                      start: 210
+                      end: 216
+                  arms:
+                    - pattern:
+                        kind:
+                          Variant:
+                            name: Pending
+                            bindings: []
+                        span:
+                          start: 226
+                          end: 233
+                      body:
+                        - kind:
+                            Expr:
+                              kind:
+                                Text: Transaction awaiting authorization
+                              span:
+                                start: 235
+                                end: 271
+                          span:
+                            start: 235
+                            end: 271
+                      span:
+                        start: 226
+                        end: 271
+                    - pattern:
+                        kind:
+                          Variant:
+                            name: Paid
+                            bindings:
+                              - receipt_id
+                        span:
+                          start: 280
+                          end: 296
+                      body:
+                        - kind:
+                            Expr:
+                              kind:
+                                Interpolated:
+                                  - Literal: "Payment finalized with receipt #"
+                                  - Expr:
+                                      kind:
+                                        Ident: receipt_id
+                                      span:
+                                        start: 332
+                                        end: 342
+                              span:
+                                start: 298
+                                end: 344
+                          span:
+                            start: 298
+                            end: 344
+                      span:
+                        start: 280
+                        end: 344
+                    - pattern:
+                        kind:
+                          Variant:
+                            name: Failed
+                            bindings:
+                              - reason
+                        span:
+                          start: 353
+                          end: 367
+                      body:
+                        - kind:
+                            Expr:
+                              kind:
+                                Interpolated:
+                                  - Literal: "Transaction rejected: "
+                                  - Expr:
+                                      kind:
+                                        Ident: reason
+                                      span:
+                                        start: 393
+                                        end: 399
+                              span:
+                                start: 369
+                                end: 401
+                          span:
+                            start: 369
+                            end: 401
+                      span:
+                        start: 353
+                        end: 401
+              span:
+                start: 205
+                end: 402
+          span:
+            start: 205
+            end: 402
+      span:
+        start: 150
+        end: 402
+      header_colon_pos: 199
+      name_span:
+        start: 153
+        end: 168

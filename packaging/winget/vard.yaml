@@ -1,0 +1,20 @@
+PackageIdentifier: VardLang.Vard
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Vard Language Contributors
+PackageName: Vard
+PackageUrl: https://github.com/Sarthak702-droid/Vard
+License: MIT OR Apache-2.0
+ShortDescription: Zero-trust, fault-isolated programming language with compile-time capabilities.
+Moniker: vard
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: vard.exe
+        PortableCommandAlias: vard
+    InstallerUrl: https://github.com/Sarthak702-droid/Vard/releases/download/v0.1.0/vard-x86_64-pc-windows-msvc.zip
+    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+ManifestType: singleton
+ManifestVersion: 1.6.0

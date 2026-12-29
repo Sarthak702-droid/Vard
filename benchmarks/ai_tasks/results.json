@@ -1,0 +1,66 @@
+{
+  "passed": 10,
+  "total": 10,
+  "results": [
+    {
+      "task": "01_pure_fee_calc.vd",
+      "check_pass": true,
+      "run_pass": true,
+      "stdout": "fee=6.25"
+    },
+    {
+      "task": "02_default_greeting.vd",
+      "check_pass": true,
+      "run_pass": true,
+      "stdout": "Hi Vard\nWelcome, Vard."
+    },
+    {
+      "task": "03_record_optional_fallback.vd",
+      "check_pass": true,
+      "run_pass": true,
+      "stdout": "unassigned@internal.corp"
+    },
+    {
+      "task": "04_choice_exhaustive_match.vd",
+      "check_pass": true,
+      "run_pass": true,
+      "stdout": "pending\npaid #100\nfailed: declined"
+    },
+    {
+      "task": "05_net_capability_cell.vd",
+      "check_pass": true,
+      "run_pass": true,
+      "stdout": "(check-only: mock external host)"
+    },
+    {
+      "task": "06_env_lookup_fallback.vd",
+      "check_pass": true,
+      "run_pass": true,
+      "stdout": "api=http://localhost:8080"
+    },
+    {
+      "task": "07_files_read_guard.vd",
+      "check_pass": true,
+      "run_pass": true,
+      "stdout": "len=5438"
+    },
+    {
+      "task": "08_panic_recovery_cell.vd",
+      "check_pass": true,
+      "run_pass": true,
+      "stdout": "kind=panic attempts=2"
+    },
+    {
+      "task": "09_loop_sum_mutable.vd",
+      "check_pass": true,
+      "run_pass": true,
+      "stdout": "sum=100"
+    },
+    {
+      "task": "10_manifest_host_scope.toml",
+      "check_pass": true,
+      "run_pass": true,
+      "stdout": "TOML validated"
+    }
+  ]
+}

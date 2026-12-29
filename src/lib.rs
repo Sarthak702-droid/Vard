@@ -1,0 +1,15 @@
+pub mod ast;
+pub mod build_emit;
+pub mod checker;
+pub mod cli;
+pub mod diagnostics;
+pub mod formatter;
+pub mod lexer;
+pub mod lockfile;
+pub mod lsp;
+pub mod manifest;
+pub mod parser;
+pub mod runtime;
+pub mod scaffold;
+pub mod vir;
+pub mod wasi_bridge;

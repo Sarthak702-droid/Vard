@@ -1,0 +1,127 @@
+# Vard v0.1 — Prompt-Optimized Language Reference (llms.txt)
+
+> Zero-trust, fault-isolated programming that feels like wearing glasses.
+> File extension: `.vd` | Manifest: `vard.toml` | CLI: `vard`
+
+## Core Rules
+1. Indentation-based scoping: blocks start with `:` followed by 4-space indentation. No braces `{}` or semicolons `;`.
+2. Immutable by default: `name = "Vard"`. Opt in to mutation with `var retries = 0`.
+3. Plain English keywords: `and`, `or`, `not`, `in`, `is`, `when`, `needs`, `allow`, `cell`.
+4. Static types: `Text`, `Int`, `Float`, `Bool`, `List`, `Map`, `List[T]`, `Map[K, V]`, `Result[T, CellError]`, `Unit`.
+5. No null: optional values use `T?` with `none` and fallback via `or` (`user.email or "fallback"`).
+6. Algebraic choices & exhaustive `when` matching replace try/catch.
+7. String interpolation uses `{expr}` inside double quotes: `"Hi {user} (#{id})"`. Escape literal braces with `\{` and `\}`.
+8. Comments start with `#`.
+
+## Capabilities (Zero Ambient Authority)
+Only 4 core capabilities exist in v0.1:
+- `net` — `net.get(url)`, `net.post(url, body)` (host-scopable in `vard.toml`: `net:api.stripe.com`)
+- `files.read` — `files.read(path)`, `files.exists(path)`, `files.list(path)` (dir-scopable in `vard.toml`: `files.read:./data`)
+- `files.write` — `files.write(path, content)`, `files.append(path, content)`, `files.delete(path)` (dir-scopable in `vard.toml`: `files.write:./out`)
+- `env` — `env.get(key)`, `env.has(key)`, `env.keys()`
+
+Pure host helpers (no capability required):
+- `terminal.print(...)`, `terminal.eprint(...)`, `print(...)`
+- `len(x)`, `text(x)`, `int(x)`, `float(x)`, `range(n)`, `range(a, b)`
+- `json.parse(s)` -> `Json` with `.get_int(k)`, `.get_float(k)`, `.get_text(k)`, `.get_bool(k)`, `.has(k)`
+- `math.abs(x)`, `math.floor(x)`, `math.ceil(x)`, `math.sqrt(x)`, `math.min(a, b)`, `math.max(a, b)`
+- `sys.panic(msg)`, `sys.sleep(ms)` (for testing Cell fault isolation & timeouts)
+
+`Response` properties: `.status` (`Int`), `.body` / `.text` (`Text`), `.ok` (`Bool`), `.json` (`Json`).
+`CellError` properties: `.kind` (`Text`), `.message` (`Text`), `.attempts` (`Int`).
+String/List/Map methods: `.len()`, `.upper()`, `.lower()`, `.trim()`, `.split(sep)`, `.contains(x)`, `.starts_with(s)`, `.ends_with(s)`, `.replace(a, b)`, `.join(sep)`, `.to_text()`, `.to_int()`, `.to_float()`.
+
+## Syntax Examples
+
+### Variables, Collections, Functions
+```vd
+title = "Production Gateway"
+var active_connections = 0
+endpoints = ["/v1/health", "/v1/charge", "/v1/telemetry"]
+
+fn greet(user: Text, formal: Bool = false) -> Text:
+    if formal:
+        return "Welcome, {user}."
+    "Hi {user}"
+```
+
+### Records and Algebraic Choices
+```vd
+record User:
+    id: Int
+    username: Text
+    email: Text?
+
+choice PaymentStatus:
+    Pending
+    Paid(receipt_id: Text)
+    Failed(reason: Text)
+```
+
+### Pattern Matching and Option Fallbacks
+```vd
+contact_email = user.email or "unassigned@internal.corp"
+
+fn process_payment(status: PaymentStatus) -> Text:
+    when status:
+        Pending: "Transaction awaiting authorization"
+        Paid(receipt_id): "Payment finalized with receipt #{receipt_id}"
+        Failed(reason): "Transaction rejected: {reason}"
+```
+
+### Compile-Time Capabilities & Fault-Isolated Cells
+```vd
+fn calculate_fee(base_amount: Float, rate: Float) -> Float:
+    base_amount * rate
+
+fn fetch_exchange_rate(currency: Text) -> Float needs net:
+    response = net.get("https://api.exchange.internal/v1/{currency}")
+    response.json.get_float("rate")
+
+fn main():
+    rate_task = cell allow [net], timeout 2s, retry 2:
+        fetch_exchange_rate("EUR")
+
+    when rate_task:
+        Ok(rate):
+            terminal.print("Current rate: {rate}")
+        Broken(err):
+            terminal.print("Worker failed safely: {err.message}.")
+```
+
+## Security Manifest (`vard.toml`)
+```toml
+[package]
+name = "payment_gateway"
+version = "0.1.0"
+vard_version = "0.1.0"
+
+[capabilities]
+allow = ["net:api.stripe.com"]
+
+[dependencies]
+date_kit = { version = "1.2.0", allow = [] }
+stripe_sdk = { version = "3.4.1", allow = ["net:api.stripe.com"] }
+```
+
+## CLI Workflow
+- `vard new <name>` — scaffold project
+- `vard run <file>` — check + execute
+- `vard check <path> [--json] [--emit-tokens] [--emit-ast] [--emit-vir]` — verify
+- `vard fix <file>` — auto-apply remediation fixes (e.g. insert `needs <cap>`)
+- `vard fmt <path> [--check]` — format to 4-space style
+- `vard test [path]` — execute `.vd` test suite
+- `vard add <pkg> [--allow <cap>] [--yes]` — inspect nutrition label & add dependency
+- `vard build <file> [--target vir|rust]` — build VIR bundle or Rust preview
+
+## Common Diagnostic Codes (`--json`)
+JSON-lines format:
+`{"status":"error","code":"E0401","message":"...","location":{"file":"main.vd","line":14,"col":12},"context":"...","remediation":"..."}`
+
+- `E0101`–`E0105`: Lexer errors (indentation, unterminated string, invalid char/interp/number)
+- `E0201`–`E0205`: Parser errors (unexpected token, missing block indent, invalid pattern/decl/cell)
+- `E0301`–`E0308`: Type & semantic errors (type mismatch, undefined symbol, immutable reassign, non-exhaustive `when`, arity, unknown field, return mismatch, duplicate decl)
+- `E0401`: Undeclared capability access (add `needs <cap>` or wrap in `cell allow [<cap>]:`)
+- `E0402`: Capability denied by `vard.toml`
+- `E0403`: Network host denied by scoped `net:<host>` rule
+- `E0405`: Capability not granted to enclosing `cell allow [...]`

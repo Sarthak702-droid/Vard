@@ -1,0 +1,15 @@
+choice PaymentStatus:
+    Pending
+    Paid(receipt_id: Text)
+    Failed(reason: Text)
+
+fn describe(status: PaymentStatus) -> Text:
+    when status:
+        Pending: "pending"
+        Paid(receipt_id): "paid #{receipt_id}"
+        Failed(reason): "failed: {reason}"
+
+fn main():
+    terminal.print(describe(Pending))
+    terminal.print(describe(Paid("100")))
+    terminal.print(describe(Failed("declined")))

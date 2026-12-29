@@ -1,0 +1,8 @@
+fn greet(user: Text, formal: Bool = false) -> Text:
+    if formal:
+        return "Welcome, {user}."
+    "Hi {user}"
+
+fn main():
+    terminal.print(greet("Vard"))
+    terminal.print(greet("Architect", true))

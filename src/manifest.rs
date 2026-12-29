@@ -1,7 +1,7 @@
 use crate::ast::Capability;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Manifest {
@@ -60,6 +60,12 @@ pub struct CapabilityPolicy {
     pub allowed_net_hosts: BTreeSet<String>,
     /// True if `net` was explicitly restricted with host scopes (e.g. `net:api.stripe.com`).
     pub net_host_restricted: bool,
+    /// Optional directory confinement roots for `files.read:<dir>`.
+    pub allowed_read_paths: Vec<PathBuf>,
+    pub files_read_restricted: bool,
+    /// Optional directory confinement roots for `files.write:<dir>`.
+    pub allowed_write_paths: Vec<PathBuf>,
+    pub files_write_restricted: bool,
 }
 
 impl CapabilityPolicy {
@@ -71,6 +77,10 @@ impl CapabilityPolicy {
         let mut allowed_caps = BTreeSet::new();
         let mut allowed_net_hosts = BTreeSet::new();
         let mut net_host_restricted = false;
+        let mut allowed_read_paths = Vec::new();
+        let mut files_read_restricted = false;
+        let mut allowed_write_paths = Vec::new();
+        let mut files_write_restricted = false;
 
         for rule in rules {
             let trimmed = rule.trim();
@@ -81,11 +91,25 @@ impl CapabilityPolicy {
                 allowed_caps.insert(Capability::Net);
                 allowed_net_hosts.insert(host.to_lowercase());
                 net_host_restricted = true;
+            } else if let Some(dir) = trimmed.strip_prefix("files.read:") {
+                if dir.is_empty() {
+                    return Err("Empty path in 'files.read:' capability rule".to_string());
+                }
+                allowed_caps.insert(Capability::FilesRead);
+                allowed_read_paths.push(resolve_policy_root(Path::new(dir)));
+                files_read_restricted = true;
+            } else if let Some(dir) = trimmed.strip_prefix("files.write:") {
+                if dir.is_empty() {
+                    return Err("Empty path in 'files.write:' capability rule".to_string());
+                }
+                allowed_caps.insert(Capability::FilesWrite);
+                allowed_write_paths.push(resolve_policy_root(Path::new(dir)));
+                files_write_restricted = true;
             } else if let Some(cap) = Capability::from_dotted(trimmed) {
                 allowed_caps.insert(cap);
             } else {
                 return Err(format!(
-                    "Unknown capability rule '{trimmed}' in vard.toml (valid: net, net:<host>, files.read, files.write, env)"
+                    "Unknown capability rule '{trimmed}' in vard.toml (valid: net, net:<host>, files.read, files.read:<dir>, files.write, files.write:<dir>, env)"
                 ));
             }
         }
@@ -94,6 +118,10 @@ impl CapabilityPolicy {
             allowed_caps: Some(allowed_caps),
             allowed_net_hosts,
             net_host_restricted,
+            allowed_read_paths,
+            files_read_restricted,
+            allowed_write_paths,
+            files_write_restricted,
         })
     }
 
@@ -118,6 +146,78 @@ impl CapabilityPolicy {
                 || (allowed.starts_with("*.") && target.ends_with(&allowed[1..]))
         })
     }
+
+    /// Confines filesystem operations to scoped directory roots when specified
+    /// (`files.read:<dir>` or `files.write:<dir>`), blocking `..` traversal and
+    /// symlinks resolving outside allowed roots.
+    pub fn permits_path(&self, cap: Capability, raw_path: &str) -> bool {
+        if !self.permits(cap) {
+            return false;
+        }
+        let (restricted, roots) = match cap {
+            Capability::FilesRead => (self.files_read_restricted, &self.allowed_read_paths),
+            Capability::FilesWrite => (self.files_write_restricted, &self.allowed_write_paths),
+            _ => return true,
+        };
+        if !restricted {
+            return true;
+        }
+
+        let target = resolve_target_path(Path::new(raw_path));
+        let Some(target) = target else {
+            return false;
+        };
+        roots.iter().any(|root| target.starts_with(root))
+    }
+}
+
+fn resolve_policy_root(p: &Path) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(p)
+    };
+    std::fs::canonicalize(&abs).unwrap_or_else(|_| normalize_lexical(&abs))
+}
+
+fn resolve_target_path(p: &Path) -> Option<PathBuf> {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(p)
+    };
+    // If file/dir exists, canonicalize follows symlinks so escapes are caught.
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return Some(canon);
+    }
+    // For new files (e.g. files.write), canonicalize the deepest existing ancestor.
+    let mut suffix = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        suffix.push(cur.file_name()?.to_os_string());
+        cur = cur.parent()?;
+    }
+    let mut base = std::fs::canonicalize(cur).ok()?;
+    for seg in suffix.into_iter().rev() {
+        base.push(seg);
+    }
+    Some(normalize_lexical(&base))
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 impl Manifest {
@@ -156,10 +256,23 @@ impl Manifest {
         }
     }
 
+    pub fn dependency_policy(&self, pkg: &str) -> Result<Option<CapabilityPolicy>, String> {
+        let Some(spec) = self.dependencies.get(pkg) else {
+            return Ok(None);
+        };
+        match spec {
+            DependencySpec::Version(_) => Ok(Some(CapabilityPolicy::from_allow_list(&[])?)),
+            DependencySpec::Detailed(d) => Ok(Some(CapabilityPolicy::from_allow_list(&d.allow)?)),
+        }
+    }
+
     pub fn format_nutrition_label(name: &str, version: &str, allow: &[String]) -> String {
         let mut out = String::new();
         out.push_str("┌──────────────────────────────────────────────┐\n");
-        out.push_str(&format!("│ SECURITY NUTRITION LABEL: {:<18} │\n", format!("{name}@{version}")));
+        out.push_str(&format!(
+            "│ SECURITY NUTRITION LABEL: {:<18} │\n",
+            format!("{name}@{version}")
+        ));
         out.push_str("├──────────────────────────────────────────────┤\n");
         if allow.is_empty() {
             out.push_str("│ Capabilities : NONE (pure / zero-trust)      │\n");
@@ -172,7 +285,10 @@ impl Manifest {
                 joined
             };
             out.push_str(&format!("│ Capabilities : {:<29} │\n", display));
-            let risk = if allow.iter().any(|c| c == "files.write" || c == "net" || c == "env") {
+            let risk = if allow
+                .iter()
+                .any(|c| c == "files.write" || c == "net" || c == "env")
+            {
                 "ELEVATED"
             } else {
                 "SCOPED"

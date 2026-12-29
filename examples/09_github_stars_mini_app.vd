@@ -1,0 +1,23 @@
+# 09 — Complete 20-Line Functional Mini-App (from Blueprint Section 5)
+
+record RepoInfo:
+    name: Text
+    stars: Int
+
+fn query_stars(slug: Text) -> Int needs net:
+    res = net.get("https://api.github.com/repos/{slug}")
+    if not res.ok:
+        sys.panic("HTTP {res.status} querying GitHub API")
+    res.json.get_int("stargazers_count")
+
+fn main():
+    target = "Sarthak702-droid/Vard"
+    job = cell allow [net], timeout 3s, retry 1:
+        query_stars(target)
+
+    when job:
+        Ok(count):
+            repo = RepoInfo(name: target, stars: count)
+            terminal.print("Repository {repo.name} holds {repo.stars} stars.")
+        Broken(err):
+            terminal.print("Failed to query metrics for {target}: {err.message}")

@@ -1,0 +1,24 @@
+# 05 — Compile-Time Capabilities: Pure vs. Effectful Functions
+
+# Pure function: cannot perform side effects
+fn calculate_fee(base_amount: Float, rate: Float) -> Float:
+    base_amount * rate
+
+# Effectful function: explicitly requests network access
+fn fetch_exchange_rate(currency: Text) -> Float needs net:
+    response = net.get("https://api.exchange.internal/v1/{currency}")
+    response.json.get_float("rate")
+
+fn main():
+    fee = calculate_fee(100.0, 0.029)
+    terminal.print("Pure fee calculation: {fee}")
+
+    # Calling an effectful function requires an explicit `cell allow [net]` gate
+    rate_task = cell allow [net], timeout 2s, retry 2:
+        fetch_exchange_rate("EUR")
+
+    when rate_task:
+        Ok(rate):
+            terminal.print("Current rate: {rate}")
+        Broken(err):
+            terminal.print("Worker failed safely: {err.message}. Using cached baseline.")

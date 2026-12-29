@@ -1,0 +1,8 @@
+[package]
+name = "payment_gateway"
+version = "0.1.0"
+vard_version = "0.1.0"
+
+[dependencies]
+date_kit = { version = "1.2.0", allow = [] }
+stripe_sdk = { version = "3.4.1", allow = ["net:api.stripe.com"] }

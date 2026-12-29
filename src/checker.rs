@@ -89,7 +89,6 @@ enum CapContext {
     },
     Cell {
         caps: BTreeSet<Capability>,
-        allow_span: Span,
     },
 }
 
@@ -309,6 +308,21 @@ impl Checker {
     }
 
     fn check_program(&mut self, program: &Program) {
+        // Verify `import` declarations against manifest capability policy bounds
+        for item in &program.items {
+            if let Item::Import { module, span } = item {
+                if module.contains("..") {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0403",
+                        format!("Suspicious import path '{module}'"),
+                        &self.file,
+                        *span,
+                        "Parent-directory traversal '..' is blocked in module imports.",
+                        "Import dependencies declared in vard.toml or local paths within the project.",
+                    ));
+                }
+            }
+        }
         // Check top-level statements first so top-level bindings are visible in functions.
         for item in &program.items {
             if let Item::Stmt(stmt) = item {
@@ -517,6 +531,20 @@ impl Checker {
                         }
                     }
                     AssignTarget::Index { object, index } => {
+                        if let ExprKind::Ident(name) = &object.kind {
+                            if let Some(existing) = self.lookup(name) {
+                                if !existing.mutable {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0303",
+                                        format!("Cannot mutate index of immutable binding '{name}'"),
+                                        &self.file,
+                                        stmt.span,
+                                        format!("'{name}' is immutable by default in Vard."),
+                                        format!("Declare it as mutable with `var {name} = ...` before mutating elements."),
+                                    ));
+                                }
+                            }
+                        }
                         let _ = self.check_expr(object);
                         let _ = self.check_expr(index);
                     }
@@ -781,6 +809,23 @@ impl Checker {
         }
     }
 
+    fn check_path_policy(&mut self, cap: Capability, args: &[CallArg], span: Span) {
+        if let Some(first) = args.first() {
+            if let ExprKind::Text(p) = &first.value.kind {
+                if !self.policy.permits_path(cap, p) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0403",
+                        format!("Path '{p}' denied by scoped '{}' policy", cap.as_str()),
+                        &self.file,
+                        span,
+                        format!("Manifest restricts '{}' paths and '{p}' is outside allowed roots.", cap.as_str()),
+                        format!("Add an allowed directory root such as \"{}:./data\" in vard.toml.", cap.as_str()),
+                    ));
+                }
+            }
+        }
+    }
+
     fn check_expr(&mut self, expr: &Expr) -> Ty {
         match &expr.kind {
             ExprKind::Int(_) => Ty::Int,
@@ -1035,10 +1080,7 @@ impl Checker {
                 }
                 let caps: BTreeSet<Capability> = allow.iter().map(|c| c.cap).collect();
                 self.push_scope();
-                self.cap_stack.push(CapContext::Cell {
-                    caps,
-                    allow_span: expr.span,
-                });
+                self.cap_stack.push(CapContext::Cell { caps });
                 let body_ty = self.check_block(body);
                 self.cap_stack.pop();
                 self.pop_scope();
@@ -1070,6 +1112,7 @@ impl Checker {
                                 span,
                                 "Call to 'files.read'",
                             );
+                            self.check_path_policy(Capability::FilesRead, args, span);
                             return Ty::Text;
                         }
                         ("files", "exists") => {
@@ -1078,6 +1121,7 @@ impl Checker {
                                 span,
                                 "Call to 'files.exists'",
                             );
+                            self.check_path_policy(Capability::FilesRead, args, span);
                             return Ty::Bool;
                         }
                         ("files", "list") => {
@@ -1086,6 +1130,7 @@ impl Checker {
                                 span,
                                 "Call to 'files.list'",
                             );
+                            self.check_path_policy(Capability::FilesRead, args, span);
                             return Ty::List(Box::new(Ty::Text));
                         }
                         ("files", "write") | ("files", "append") | ("files", "delete") => {
@@ -1094,6 +1139,7 @@ impl Checker {
                                 span,
                                 &format!("Call to 'files.{field}'"),
                             );
+                            self.check_path_policy(Capability::FilesWrite, args, span);
                             return Ty::Unit;
                         }
                         ("env", "get") => {
@@ -1411,6 +1457,16 @@ impl Checker {
                             "Add a `none:` arm or a wildcard `_:` arm.",
                         ));
                     }
+                }
+                Ty::Int | Ty::Float | Ty::Text => {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0304",
+                        format!("Non-exhaustive 'when' match on {}", subj_ty.display()),
+                        &self.file,
+                        span,
+                        format!("Matching open type {} requires a catch-all arm.", subj_ty.display()),
+                        "Add a wildcard `_:` arm to handle all remaining values.",
+                    ));
                 }
                 _ => {}
             }

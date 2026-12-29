@@ -156,6 +156,31 @@ impl Parser {
                         self.synchronize_line();
                     }
                 }
+                TokenKind::Import => {
+                    let start = self.advance().span;
+                    match self.peek_kind().clone() {
+                        TokenKind::Ident(name) => {
+                            let tok = self.advance();
+                            items.push(Item::Import { module: name, span: start.join(tok.span) });
+                        }
+                        TokenKind::Str(path) => {
+                            let tok = self.advance();
+                            items.push(Item::Import { module: path, span: start.join(tok.span) });
+                        }
+                        _ => {
+                            let tok = self.peek().clone();
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0201",
+                                "Expected module name or path after 'import'",
+                                &self.file,
+                                tok.span,
+                                format!("Found {} instead.", describe_token(&tok.kind)),
+                                "Write `import date_kit` or `import \"./helpers.vd\"`.",
+                            ));
+                            self.synchronize_line();
+                        }
+                    }
+                }
                 TokenKind::Dedent => {
                     self.advance();
                 }

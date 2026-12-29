@@ -1,0 +1,231 @@
+---
+source: tests/snapshots_test.rs
+expression: tokens
+---
+- kind:
+    Ident: title
+  span:
+    start: 1
+    end: 6
+- kind: Assign
+  span:
+    start: 7
+    end: 8
+- kind:
+    Str: Production Gateway
+  span:
+    start: 9
+    end: 29
+- kind: Newline
+  span:
+    start: 29
+    end: 30
+- kind: Var
+  span:
+    start: 30
+    end: 33
+- kind:
+    Ident: active_connections
+  span:
+    start: 34
+    end: 52
+- kind: Assign
+  span:
+    start: 53
+    end: 54
+- kind:
+    Int: 0
+  span:
+    start: 55
+    end: 56
+- kind: Newline
+  span:
+    start: 56
+    end: 57
+- kind:
+    Ident: endpoints
+  span:
+    start: 57
+    end: 66
+- kind: Assign
+  span:
+    start: 67
+    end: 68
+- kind: LBracket
+  span:
+    start: 69
+    end: 70
+- kind:
+    Str: /v1/health
+  span:
+    start: 70
+    end: 82
+- kind: Comma
+  span:
+    start: 82
+    end: 83
+- kind:
+    Str: /v1/charge
+  span:
+    start: 84
+    end: 96
+- kind: Comma
+  span:
+    start: 96
+    end: 97
+- kind:
+    Str: /v1/telemetry
+  span:
+    start: 98
+    end: 113
+- kind: RBracket
+  span:
+    start: 113
+    end: 114
+- kind: Newline
+  span:
+    start: 114
+    end: 115
+- kind: Fn
+  span:
+    start: 116
+    end: 118
+- kind:
+    Ident: greet
+  span:
+    start: 119
+    end: 124
+- kind: LParen
+  span:
+    start: 124
+    end: 125
+- kind:
+    Ident: user
+  span:
+    start: 125
+    end: 129
+- kind: Colon
+  span:
+    start: 129
+    end: 130
+- kind:
+    Ident: Text
+  span:
+    start: 131
+    end: 135
+- kind: Comma
+  span:
+    start: 135
+    end: 136
+- kind:
+    Ident: formal
+  span:
+    start: 137
+    end: 143
+- kind: Colon
+  span:
+    start: 143
+    end: 144
+- kind:
+    Ident: Bool
+  span:
+    start: 145
+    end: 149
+- kind: Assign
+  span:
+    start: 150
+    end: 151
+- kind:
+    Bool: false
+  span:
+    start: 152
+    end: 157
+- kind: RParen
+  span:
+    start: 157
+    end: 158
+- kind: Arrow
+  span:
+    start: 159
+    end: 161
+- kind:
+    Ident: Text
+  span:
+    start: 162
+    end: 166
+- kind: Colon
+  span:
+    start: 166
+    end: 167
+- kind: Newline
+  span:
+    start: 167
+    end: 168
+- kind: Indent
+  span:
+    start: 168
+    end: 172
+- kind: If
+  span:
+    start: 172
+    end: 174
+- kind:
+    Ident: formal
+  span:
+    start: 175
+    end: 181
+- kind: Colon
+  span:
+    start: 181
+    end: 182
+- kind: Newline
+  span:
+    start: 182
+    end: 183
+- kind: Indent
+  span:
+    start: 183
+    end: 191
+- kind: Return
+  span:
+    start: 191
+    end: 197
+- kind:
+    FStr:
+      - Literal: "Welcome, "
+      - Expr:
+          - user
+          - 209
+      - Literal: "."
+  span:
+    start: 198
+    end: 216
+- kind: Newline
+  span:
+    start: 216
+    end: 217
+- kind: Dedent
+  span:
+    start: 217
+    end: 221
+- kind:
+    FStr:
+      - Literal: "Hi "
+      - Expr:
+          - user
+          - 226
+  span:
+    start: 221
+    end: 232
+- kind: Newline
+  span:
+    start: 232
+    end: 233
+- kind: Dedent
+  span:
+    start: 233
+    end: 233
+- kind: Eof
+  span:
+    start: 233
+    end: 233

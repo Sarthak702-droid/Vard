@@ -1,0 +1,19 @@
+# 02 — Variables, Collections, and Functions
+
+# Variable declarations
+title = "Production Gateway"
+var active_connections = 0
+endpoints = ["/v1/health", "/v1/charge", "/v1/telemetry"]
+
+fn greet(user: Text, formal: Bool = false) -> Text:
+    if formal:
+        return "Welcome, {user}."
+    "Hi {user}"
+
+fn main():
+    active_connections += 3
+    terminal.print("{title} ({active_connections} active)")
+    terminal.print(greet("Alice"))
+    terminal.print(greet("Alice", true))
+    for ep in endpoints:
+        terminal.print("  route: {ep}")

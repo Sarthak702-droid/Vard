@@ -1,0 +1,9 @@
+record User:
+    id: Int
+    username: Text
+    email: Text?
+
+fn main():
+    user = User(id: 1, username: "alice", email: none)
+    contact = user.email or "unassigned@internal.corp"
+    terminal.print(contact)
