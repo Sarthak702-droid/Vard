@@ -1,0 +1,78 @@
+(* Vard v0.1 Formal EBNF Grammar *)
+
+program        = { NEWLINE | item } EOF ;
+item           = import_decl | fn_decl | record_decl | choice_decl | stmt ;
+import_decl    = "import" ( IDENT | STRING ) ;
+
+fn_decl        = "fn" IDENT "(" [ param_list ] ")" [ "->" type_expr ] [ needs_clause ] ":" block ;
+param_list     = param { "," param } [ "," ] ;
+param          = IDENT [ ":" type_expr ] [ "=" expr ] ;
+needs_clause   = "needs" cap_list ;
+cap_list       = "[" [ capability { "," capability } [ "," ] ] "]"
+               | capability { "," capability } ;
+capability     = IDENT [ "." IDENT ] ;   (* net | files.read | files.write | env *)
+
+record_decl    = "record" IDENT ":" NEWLINE INDENT { field_decl NEWLINE } DEDENT ;
+field_decl     = IDENT ":" type_expr ;
+
+choice_decl    = "choice" IDENT ":" NEWLINE INDENT { variant_decl NEWLINE } DEDENT ;
+variant_decl   = IDENT [ "(" [ field_decl { "," field_decl } [ "," ] ] ")" ] ;
+
+type_expr      = IDENT [ "[" type_expr { "," type_expr } "]" ] [ "?" ] ;
+
+block          = NEWLINE INDENT { stmt | NEWLINE } DEDENT
+               | stmt ;
+
+stmt           = var_decl
+               | typed_let
+               | assign_stmt
+               | return_stmt
+               | "break"
+               | "continue"
+               | if_stmt
+               | for_stmt
+               | while_stmt
+               | expr ;
+
+var_decl       = "var" IDENT [ ":" type_expr ] "=" expr ;
+typed_let      = IDENT ":" type_expr "=" expr ;
+assign_stmt    = assign_target ( "=" | "+=" | "-=" | "*=" | "/=" ) expr ;
+assign_target  = IDENT | expr "[" expr "]" | expr "." IDENT ;
+return_stmt    = "return" [ expr ] ;
+
+if_stmt        = "if" expr ":" block
+                 { "elif" expr ":" block }
+                 [ "else" ":" block ] ;
+for_stmt       = "for" IDENT "in" expr ":" block ;
+while_stmt     = "while" expr ":" block ;
+
+expr           = or_expr ;
+or_expr        = and_expr { "or" and_expr } ;
+and_expr       = cmp_expr { "and" cmp_expr } ;
+cmp_expr       = add_expr { ( "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" | "is" ) add_expr } ;
+add_expr       = mul_expr { ( "+" | "-" ) mul_expr } ;
+mul_expr       = unary_expr { ( "*" | "/" | "%" ) unary_expr } ;
+unary_expr     = ( "-" | "not" ) unary_expr | postfix_expr ;
+
+postfix_expr   = primary { "." IDENT | "[" expr "]" | "(" [ arg_list ] ")" } ;
+arg_list       = arg { "," arg } [ "," ] ;
+arg            = [ IDENT ":" ] expr ;
+
+primary        = INT | FLOAT | DURATION | STRING | FSTRING | BOOL | "none"
+               | IDENT
+               | "(" expr ")"
+               | "[" [ expr { "," expr } [ "," ] ] "]"
+               | "{" [ expr ":" expr { "," expr ":" expr } [ "," ] ] "}"
+               | when_expr
+               | cell_expr ;
+
+when_expr      = "when" expr ":" NEWLINE INDENT { when_arm NEWLINE } DEDENT ;
+when_arm       = pattern ":" block ;
+pattern        = "_" | "none" | BOOL | INT | FLOAT | STRING
+               | IDENT [ "(" [ IDENT { "," IDENT } [ "," ] ] ")" ] ;
+
+cell_expr      = "cell" [ cell_clause { "," cell_clause } ] ":" block ;
+cell_clause    = "allow" "[" [ capability { "," capability } [ "," ] ] "]"
+               | "timeout" ( DURATION | INT )
+               | "retry" INT
+               | "fuel" INT ;

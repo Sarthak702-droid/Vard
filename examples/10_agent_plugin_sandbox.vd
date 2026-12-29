@@ -1,0 +1,24 @@
+# 10 — AI Agent Tool Execution Sandbox (Primary Beachhead Use Case)
+
+choice ToolResult:
+    Summary(text: Text)
+    Denied(reason: Text)
+
+fn run_untrusted_agent_tool(payload: Text) -> ToolResult:
+    # Execute untrusted logic with ZERO system capabilities & strict fuel/timeout limits
+    sandbox = cell allow [], timeout 200ms, retry 0, fuel 50000:
+        parsed = json.parse(payload)
+        action = parsed.get_text("action")
+        "Executed pure tool action: {action}"
+
+    when sandbox:
+        Ok(msg): Summary(msg)
+        Broken(err): Denied(err.message)
+
+fn main():
+    res = run_untrusted_agent_tool("\{\"action\": \"summarize_ledger\"\}")
+    when res:
+        Summary(msg):
+            terminal.print("AGENT OK: {msg}")
+        Denied(reason):
+            terminal.print("AGENT BLOCKED: {reason}")

@@ -55,6 +55,7 @@ pub enum Item {
     FnDecl(FnDecl),
     RecordDecl(RecordDecl),
     ChoiceDecl(ChoiceDecl),
+    Import { module: String, span: Span },
     Stmt(Stmt),
 }
 

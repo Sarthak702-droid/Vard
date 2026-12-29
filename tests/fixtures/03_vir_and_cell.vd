@@ -1,0 +1,16 @@
+fn compute() -> Int:
+    var sum = 0
+    for n in range(1, 6):
+        sum += n * 2
+    sum
+
+fn main():
+    folded = 2 + 3 * 4
+    terminal.print("folded={folded}")
+    res = cell allow [], timeout 1s:
+        compute()
+    when res:
+        Ok(total):
+            terminal.print("sum={total}")
+        Broken(err):
+            terminal.print("err={err.message}")

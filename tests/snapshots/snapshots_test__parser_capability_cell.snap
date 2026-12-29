@@ -1,0 +1,311 @@
+---
+source: tests/snapshots_test.rs
+expression: program
+---
+items:
+  - FnDecl:
+      name: fetch_exchange_rate
+      params:
+        - name: currency
+          type_ann:
+            Named: Text
+          default: ~
+          span:
+            start: 24
+            end: 38
+      return_type:
+        Named: Float
+      needs:
+        - cap: Net
+          span:
+            start: 55
+            end: 58
+      body:
+        - kind:
+            Assign:
+              target:
+                Var: response
+              op: Assign
+              value:
+                kind:
+                  Call:
+                    callee:
+                      kind:
+                        Member:
+                          object:
+                            kind:
+                              Ident: net
+                            span:
+                              start: 75
+                              end: 78
+                          field: get
+                      span:
+                        start: 75
+                        end: 82
+                    args:
+                      - name: ~
+                        value:
+                          kind:
+                            Interpolated:
+                              - Literal: "https://api.exchange.internal/v1/"
+                              - Expr:
+                                  kind:
+                                    Ident: currency
+                                  span:
+                                    start: 118
+                                    end: 126
+                          span:
+                            start: 83
+                            end: 128
+                        span:
+                          start: 83
+                          end: 128
+                span:
+                  start: 75
+                  end: 129
+          span:
+            start: 64
+            end: 129
+        - kind:
+            Expr:
+              kind:
+                Call:
+                  callee:
+                    kind:
+                      Member:
+                        object:
+                          kind:
+                            Member:
+                              object:
+                                kind:
+                                  Ident: response
+                                span:
+                                  start: 134
+                                  end: 142
+                              field: json
+                          span:
+                            start: 134
+                            end: 147
+                        field: get_float
+                    span:
+                      start: 134
+                      end: 157
+                  args:
+                    - name: ~
+                      value:
+                        kind:
+                          Text: rate
+                        span:
+                          start: 158
+                          end: 164
+                      span:
+                        start: 158
+                        end: 164
+              span:
+                start: 134
+                end: 165
+          span:
+            start: 134
+            end: 165
+      span:
+        start: 1
+        end: 165
+      header_colon_pos: 58
+      name_span:
+        start: 4
+        end: 23
+  - FnDecl:
+      name: main
+      params: []
+      return_type: ~
+      needs: []
+      body:
+        - kind:
+            Assign:
+              target:
+                Var: rate_task
+              op: Assign
+              value:
+                kind:
+                  Cell:
+                    allow:
+                      - cap: Net
+                        span:
+                          start: 206
+                          end: 209
+                    timeout_ms: 2000
+                    retry: 2
+                    fuel: ~
+                    body:
+                      - kind:
+                          Expr:
+                            kind:
+                              Call:
+                                callee:
+                                  kind:
+                                    Ident: fetch_exchange_rate
+                                  span:
+                                    start: 241
+                                    end: 260
+                                args:
+                                  - name: ~
+                                    value:
+                                      kind:
+                                        Text: EUR
+                                      span:
+                                        start: 261
+                                        end: 266
+                                    span:
+                                      start: 261
+                                      end: 266
+                            span:
+                              start: 241
+                              end: 267
+                        span:
+                          start: 241
+                          end: 267
+                span:
+                  start: 194
+                  end: 267
+          span:
+            start: 182
+            end: 267
+        - kind:
+            Expr:
+              kind:
+                When:
+                  subject:
+                    kind:
+                      Ident: rate_task
+                    span:
+                      start: 277
+                      end: 286
+                  arms:
+                    - pattern:
+                        kind:
+                          Variant:
+                            name: Ok
+                            bindings:
+                              - rate
+                        span:
+                          start: 296
+                          end: 304
+                      body:
+                        - kind:
+                            Expr:
+                              kind:
+                                Call:
+                                  callee:
+                                    kind:
+                                      Member:
+                                        object:
+                                          kind:
+                                            Ident: terminal
+                                          span:
+                                            start: 318
+                                            end: 326
+                                        field: print
+                                    span:
+                                      start: 318
+                                      end: 332
+                                  args:
+                                    - name: ~
+                                      value:
+                                        kind:
+                                          Interpolated:
+                                            - Literal: "Current rate: "
+                                            - Expr:
+                                                kind:
+                                                  Ident: rate
+                                                span:
+                                                  start: 349
+                                                  end: 353
+                                        span:
+                                          start: 333
+                                          end: 355
+                                      span:
+                                        start: 333
+                                        end: 355
+                              span:
+                                start: 318
+                                end: 356
+                          span:
+                            start: 318
+                            end: 356
+                      span:
+                        start: 296
+                        end: 356
+                    - pattern:
+                        kind:
+                          Variant:
+                            name: Broken
+                            bindings:
+                              - err
+                        span:
+                          start: 365
+                          end: 376
+                      body:
+                        - kind:
+                            Expr:
+                              kind:
+                                Call:
+                                  callee:
+                                    kind:
+                                      Member:
+                                        object:
+                                          kind:
+                                            Ident: terminal
+                                          span:
+                                            start: 390
+                                            end: 398
+                                        field: print
+                                    span:
+                                      start: 390
+                                      end: 404
+                                  args:
+                                    - name: ~
+                                      value:
+                                        kind:
+                                          Interpolated:
+                                            - Literal: "Worker failed safely: "
+                                            - Expr:
+                                                kind:
+                                                  Member:
+                                                    object:
+                                                      kind:
+                                                        Ident: err
+                                                      span:
+                                                        start: 429
+                                                        end: 432
+                                                    field: message
+                                                span:
+                                                  start: 429
+                                                  end: 440
+                                        span:
+                                          start: 405
+                                          end: 442
+                                      span:
+                                        start: 405
+                                        end: 442
+                              span:
+                                start: 390
+                                end: 443
+                          span:
+                            start: 390
+                            end: 443
+                      span:
+                        start: 365
+                        end: 443
+              span:
+                start: 272
+                end: 444
+          span:
+            start: 272
+            end: 444
+      span:
+        start: 167
+        end: 444
+      header_colon_pos: 176
+      name_span:
+        start: 170
+        end: 174

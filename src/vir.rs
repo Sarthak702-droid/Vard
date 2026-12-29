@@ -215,6 +215,7 @@ pub fn lower(program: &Program) -> VirProgram {
                     body,
                 });
             }
+            Item::Import { .. } => {}
             Item::Stmt(s) => raw_top.push(s.clone()),
         }
     }

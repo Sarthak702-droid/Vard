@@ -2,11 +2,35 @@ use crate::ast::{AssignOp, BinaryOp, Capability, PatternKind, UnaryOp};
 use crate::manifest::{extract_url_host, CapabilityPolicy};
 use crate::vir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Write;
+use std::io::{Read, Write};
+const MAX_CALL_DEPTH: usize = 128;
+const MAX_REDIRECTS: usize = 5;
+const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_CELL_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
+
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+
+thread_local! {
+    static IN_VARD_CELL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static CELL_HOOK_INIT: std::sync::Once = std::sync::Once::new();
+
+fn ensure_cell_panic_hook() {
+    CELL_HOOK_INIT.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let inside_cell = IN_VARD_CELL.with(|f| f.get());
+            if !inside_cell {
+                prev(info);
+            }
+        }));
+    });
+}
+
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -343,6 +367,9 @@ struct Vm {
     cancel: Arc<AtomicBool>,
     fuel_remaining: Option<u64>,
     deadline: Option<Instant>,
+    call_depth: usize,
+    memory_bytes: usize,
+    memory_limit: Option<usize>,
 }
 
 impl Vm {
@@ -355,6 +382,7 @@ impl Vm {
         fuel_remaining: Option<u64>,
         deadline: Option<Instant>,
     ) -> Self {
+        let is_cell = cell_caps.is_some();
         let mut records = HashMap::new();
         for r in &program.records {
             records.insert(r.name.clone(), r.clone());
@@ -382,6 +410,9 @@ impl Vm {
             cancel,
             fuel_remaining,
             deadline,
+            call_depth: 0,
+            memory_bytes: 0,
+            memory_limit: if is_cell { Some(DEFAULT_CELL_MEMORY_LIMIT) } else { None },
         }
     }
 
@@ -448,6 +479,33 @@ impl Vm {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn charge_memory(&mut self, bytes: usize) -> Result<(), RuntimeError> {
+        if let Some(limit) = self.memory_limit {
+            self.memory_bytes = self.memory_bytes.saturating_add(bytes);
+            if self.memory_bytes > limit {
+                return Err(RuntimeError::err(
+                    "memory_limit",
+                    format!("Cell exceeded memory budget ({limit} bytes)"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_path_capability(&self, cap: Capability, path: &str) -> Result<(), RuntimeError> {
+        self.check_capability(cap, None)?;
+        if !self.policy.permits_path(cap, path) {
+            return Err(RuntimeError::err(
+                "path_denied",
+                format!(
+                    "Path '{path}' denied by scoped '{}' policy in vard.toml",
+                    cap.as_str()
+                ),
+            ));
         }
         Ok(())
     }
@@ -592,26 +650,27 @@ impl Vm {
                         ));
                     }
                 };
-                self.scopes.push(HashMap::new());
                 for item in items {
                     self.tick()?;
+                    self.scopes.push(HashMap::new());
                     self.define_var(var.clone(), item, false);
-                    match self.exec_block(body)? {
+                    let res = self.exec_block(body);
+                    self.scopes.pop();
+                    match res? {
                         (_, Flow::None) | (_, Flow::Continue) => continue,
                         (_, Flow::Break) => break,
-                        (v, Flow::Return(rv)) => {
-                            self.scopes.pop();
-                            return Ok((v, Flow::Return(rv)));
-                        }
+                        (v, Flow::Return(rv)) => return Ok((v, Flow::Return(rv))),
                     }
                 }
-                self.scopes.pop();
                 Ok((Value::Unit, Flow::None))
             }
             VirStmt::While { cond, body } => {
                 while self.eval_expr(cond)?.is_truthy() {
                     self.tick()?;
-                    match self.exec_block(body)? {
+                    self.scopes.push(HashMap::new());
+                    let res = self.exec_block(body);
+                    self.scopes.pop();
+                    match res? {
                         (_, Flow::None) | (_, Flow::Continue) => continue,
                         (_, Flow::Break) => break,
                         (v, Flow::Return(rv)) => return Ok((v, Flow::Return(rv))),
@@ -629,6 +688,12 @@ impl Vm {
     fn assign_index(&mut self, name: &str, idx: Value, val: Value) -> Result<(), RuntimeError> {
         for scope in self.scopes.iter_mut().rev() {
             if let Some(entry) = scope.get_mut(name) {
+                if !entry.mutable {
+                    return Err(RuntimeError::err(
+                        "immutable",
+                        format!("Cannot mutate index of immutable binding '{name}'"),
+                    ));
+                }
                 match (&mut entry.value, idx) {
                     (Value::List(list), Value::Int(i)) => {
                         let i = i as usize;
@@ -697,7 +762,7 @@ impl Vm {
                         VirInterpPart::Expr(e) => out.push_str(&self.eval_expr(e)?.display()),
                     }
                 }
-                Ok(Value::Text(out))
+                self.charge_memory(out.len())?; Ok(Value::Text(out))
             }
             VirExpr::Var(name) => {
                 if let Some(v) = self.get_var(name) {
@@ -722,7 +787,7 @@ impl Vm {
                 for i in items {
                     out.push(self.eval_expr(i)?);
                 }
-                Ok(Value::List(out))
+                self.charge_memory(out.len() * 32)?; Ok(Value::List(out))
             }
             VirExpr::Map(entries) => {
                 let mut map = BTreeMap::new();
@@ -1026,11 +1091,19 @@ impl Vm {
             );
         }
 
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(RuntimeError::err(
+                "stack_overflow",
+                format!("Maximum call depth ({MAX_CALL_DEPTH}) exceeded calling '{name}'"),
+            ));
+        }
+        self.call_depth += 1;
         self.scopes.push(frame);
         self.fn_caps.push(func.effect_boundary.clone());
         let res = self.exec_block(&func.body);
         self.fn_caps.pop();
         self.scopes.pop();
+        self.call_depth -= 1;
 
         let (val, flow) = res?;
         match flow {
@@ -1053,87 +1126,28 @@ impl Vm {
             }
             ("net", "get") => {
                 let url = args.first().map(|a| a.display()).unwrap_or_default();
-                self.check_capability(Capability::Net, Some(&url))?;
-                let timeout = self
-                    .deadline
-                    .map(|dl| dl.saturating_duration_since(Instant::now()))
-                    .unwrap_or(Duration::from_secs(15));
-                let agent = ureq::AgentBuilder::new().timeout(timeout).build();
-                let resp = agent.get(&url).call();
-                match resp {
-                    Ok(r) => {
-                        let status = r.status() as i64;
-                        let body = r
-                            .into_string()
-                            .map_err(|e| RuntimeError::err("network_error", e.to_string()))?;
-                        Ok(Value::Response {
-                            status,
-                            body,
-                            ok: (200..300).contains(&status),
-                        })
-                    }
-                    Err(ureq::Error::Status(code, r)) => {
-                        let body = r.into_string().unwrap_or_default();
-                        Ok(Value::Response {
-                            status: code as i64,
-                            body,
-                            ok: false,
-                        })
-                    }
-                    Err(e) => Err(RuntimeError::err("network_error", e.to_string())),
-                }
+                self.http_request("GET", &url, None)
             }
             ("net", "post") => {
                 let url = args.first().map(|a| a.display()).unwrap_or_default();
                 let body = args.get(1).map(|a| a.display()).unwrap_or_default();
-                self.check_capability(Capability::Net, Some(&url))?;
-                let timeout = self
-                    .deadline
-                    .map(|dl| dl.saturating_duration_since(Instant::now()))
-                    .unwrap_or(Duration::from_secs(15));
-                let agent = ureq::AgentBuilder::new().timeout(timeout).build();
-                match agent
-                    .post(&url)
-                    .set("Content-Type", "application/json")
-                    .send_string(&body)
-                {
-                    Ok(r) => {
-                        let status = r.status() as i64;
-                        let resp_body = r
-                            .into_string()
-                            .map_err(|e| RuntimeError::err("network_error", e.to_string()))?;
-                        Ok(Value::Response {
-                            status,
-                            body: resp_body,
-                            ok: (200..300).contains(&status),
-                        })
-                    }
-                    Err(ureq::Error::Status(code, r)) => {
-                        let resp_body = r.into_string().unwrap_or_default();
-                        Ok(Value::Response {
-                            status: code as i64,
-                            body: resp_body,
-                            ok: false,
-                        })
-                    }
-                    Err(e) => Err(RuntimeError::err("network_error", e.to_string())),
-                }
+                self.http_request("POST", &url, Some(&body))
             }
             ("files", "read") => {
-                self.check_capability(Capability::FilesRead, None)?;
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_path_capability(Capability::FilesRead, &path)?;
                 std::fs::read_to_string(&path)
                     .map(Value::Text)
                     .map_err(|e| RuntimeError::err("io_error", format!("Failed to read '{path}': {e}")))
             }
             ("files", "exists") => {
-                self.check_capability(Capability::FilesRead, None)?;
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_path_capability(Capability::FilesRead, &path)?;
                 Ok(Value::Bool(std::path::Path::new(&path).exists()))
             }
             ("files", "list") => {
-                self.check_capability(Capability::FilesRead, None)?;
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_path_capability(Capability::FilesRead, &path)?;
                 let entries = std::fs::read_dir(&path)
                     .map_err(|e| RuntimeError::err("io_error", format!("Failed to list '{path}': {e}")))?;
                 let mut names = Vec::new();
@@ -1146,16 +1160,16 @@ impl Vm {
                 Ok(Value::List(names))
             }
             ("files", "write") => {
-                self.check_capability(Capability::FilesWrite, None)?;
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_path_capability(Capability::FilesWrite, &path)?;
                 let content = args.get(1).map(|a| a.display()).unwrap_or_default();
                 std::fs::write(&path, content)
                     .map(|_| Value::Unit)
                     .map_err(|e| RuntimeError::err("io_error", format!("Failed to write '{path}': {e}")))
             }
             ("files", "append") => {
-                self.check_capability(Capability::FilesWrite, None)?;
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_path_capability(Capability::FilesWrite, &path)?;
                 let content = args.get(1).map(|a| a.display()).unwrap_or_default();
                 let mut f = std::fs::OpenOptions::new()
                     .create(true)
@@ -1167,8 +1181,8 @@ impl Vm {
                     .map_err(|e| RuntimeError::err("io_error", format!("Failed to append '{path}': {e}")))
             }
             ("files", "delete") => {
-                self.check_capability(Capability::FilesWrite, None)?;
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
+                self.check_path_capability(Capability::FilesWrite, &path)?;
                 std::fs::remove_file(&path)
                     .map(|_| Value::Unit)
                     .map_err(|e| RuntimeError::err("io_error", format!("Failed to delete '{path}': {e}")))
@@ -1259,6 +1273,70 @@ impl Vm {
 
     /// Executes a `cell` inside an isolated OS thread with panic containment,
     /// zero shared mutable state, cooperative cancellation, timeout, fuel, and retry policy.
+    fn http_request(
+        &mut self,
+        initial_method: &str,
+        initial_url: &str,
+        initial_body: Option<&str>,
+    ) -> Result<Value, RuntimeError> {
+        let mut current_url = initial_url.to_string();
+        let mut method = initial_method.to_string();
+        let mut body_opt = initial_body.map(|b| b.to_string());
+
+        for _hop in 0..=MAX_REDIRECTS {
+            self.check_capability(Capability::Net, Some(&current_url))?;
+            let timeout = self
+                .deadline
+                .map(|dl| dl.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_secs(15));
+            let agent = ureq::AgentBuilder::new()
+                .redirects(0)
+                .timeout(timeout)
+                .build();
+
+            let resp = if method == "POST" {
+                agent
+                    .post(&current_url)
+                    .set("Content-Type", "application/json")
+                    .send_string(body_opt.as_deref().unwrap_or(""))
+            } else {
+                agent.get(&current_url).call()
+            };
+
+            let r = match resp {
+                Ok(r) => r,
+                Err(ureq::Error::Status(_, r)) => r,
+                Err(e) => return Err(RuntimeError::err("network_error", e.to_string())),
+            };
+
+            let status = r.status() as i64;
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if let Some(loc) = r.header("Location") {
+                    let next = resolve_redirect_url(&current_url, loc);
+                    if status == 303 || ((status == 301 || status == 302) && method == "POST") {
+                        method = "GET".to_string();
+                        body_opt = None;
+                    }
+                    current_url = next;
+                    continue;
+                }
+            }
+
+            let body = read_bounded_body(r, MAX_HTTP_BODY_BYTES)?;
+            self.charge_memory(body.len())?;
+            return Ok(Value::Response {
+                status,
+                body,
+                ok: (200..300).contains(&status),
+            });
+        }
+
+        Err(RuntimeError::err(
+            "network_error",
+            format!("Too many HTTP redirects (max {MAX_REDIRECTS})"),
+        ))
+    }
+
     fn run_cell(
         &self,
         allow: &BTreeSet<Capability>,
@@ -1285,7 +1363,11 @@ impl Vm {
 
             let (tx, rx) = mpsc::channel();
 
-            std::thread::spawn(move || {
+            ensure_cell_panic_hook();
+            let spawned = std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                IN_VARD_CELL.with(|f| f.set(true));
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     let mut worker = Vm::new(
                         program,
@@ -1300,8 +1382,9 @@ impl Vm {
                     worker.exec_block(&body_clone)
                 }));
 
+                IN_VARD_CELL.with(|f| f.set(false));
                 let outcome = match result {
-                    Ok(Ok((val, Flow::Return(rv)))) => Ok(rv),
+                    Ok(Ok((_val, Flow::Return(rv)))) => Ok(rv),
                     Ok(Ok((val, _))) => Ok(val),
                     Ok(Err(e)) => Err(e),
                     Err(payload) => {
@@ -1317,6 +1400,13 @@ impl Vm {
                 };
                 let _ = tx.send(outcome);
             });
+            if spawned.is_err() {
+                return Value::Broken {
+                    kind: "resource_error".to_string(),
+                    message: "Failed to spawn isolated cell thread".to_string(),
+                    attempts: attempt,
+                };
+            }
 
             let wait_result = match timeout_ms {
                 Some(ms) => match rx.recv_timeout(Duration::from_millis(ms)) {
@@ -1383,11 +1473,17 @@ fn eval_binary(op: BinaryOp, left: Value, right: Value) -> Result<Value, Runtime
             )),
         },
         BinaryOp::Sub => match (left, right) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.wrapping_sub(b))),
+            (Value::Int(a), Value::Int(b)) => a
+                .checked_sub(b)
+                .map(Value::Int)
+                .ok_or_else(|| RuntimeError::err("overflow", "Integer subtraction overflow")),
             (a, b) => Ok(Value::Float(to_f64(&a)? - to_f64(&b)?)),
         },
         BinaryOp::Mul => match (left, right) {
-            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.wrapping_mul(b))),
+            (Value::Int(a), Value::Int(b)) => a
+                .checked_mul(b)
+                .map(Value::Int)
+                .ok_or_else(|| RuntimeError::err("overflow", "Integer multiplication overflow")),
             (a, b) => Ok(Value::Float(to_f64(&a)? * to_f64(&b)?)),
         },
         BinaryOp::Div => match (left, right) {
@@ -1638,4 +1734,38 @@ fn match_pattern(
             _ => false,
         },
     }
+}
+
+fn read_bounded_body(resp: ureq::Response, max_bytes: usize) -> Result<String, RuntimeError> {
+    let mut buf = Vec::new();
+    let mut limited = resp.into_reader().take((max_bytes as u64) + 1);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| RuntimeError::err("network_error", e.to_string()))?;
+    if buf.len() > max_bytes {
+        return Err(RuntimeError::err(
+            "memory_limit",
+            format!("HTTP response exceeded maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| RuntimeError::err("network_error", format!("Invalid UTF-8 response: {e}")))
+}
+
+fn resolve_redirect_url(base: &str, location: &str) -> String {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return location.to_string();
+    }
+    let (scheme, rest) = base.split_once("://").unwrap_or(("http", base));
+    if location.starts_with("//") {
+        return format!("{scheme}:{location}");
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if location.starts_with('/') {
+        return format!("{scheme}://{authority}{location}");
+    }
+    let after_auth = &rest[authority.len()..];
+    let path_part = after_auth.split(['?', '#']).next().unwrap_or("");
+    let dir = path_part.rfind('/').map(|i| &path_part[..=i]).unwrap_or("/");
+    format!("{scheme}://{authority}{dir}{location}")
 }

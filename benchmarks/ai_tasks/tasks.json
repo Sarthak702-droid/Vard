@@ -1,0 +1,47 @@
+{
+  "benchmark": "vard-v0.1-ai-ergonomics",
+  "reference": "../../llms.txt",
+  "validator": "vard check --json <solution.vd>",
+  "tasks": [
+    {
+      "id": "01_pure_fee_calc",
+      "prompt": "Write a pure function `calculate_fee(base: Float, rate: Float) -> Float` and print the fee for 250.0 at 0.025 in `main()`."
+    },
+    {
+      "id": "02_default_greeting",
+      "prompt": "Write `greet(user: Text, formal: Bool = false) -> Text` returning `Welcome, {user}.` when formal and `Hi {user}` otherwise."
+    },
+    {
+      "id": "03_record_optional_fallback",
+      "prompt": "Define record `User` with `id: Int`, `username: Text`, `email: Text?` and fall back to `unassigned@internal.corp` with `or`."
+    },
+    {
+      "id": "04_choice_exhaustive_match",
+      "prompt": "Define choice `PaymentStatus` (`Pending`, `Paid(receipt_id: Text)`, `Failed(reason: Text)`) and exhaustively match it with `when`."
+    },
+    {
+      "id": "05_net_capability_cell",
+      "prompt": "Write `fetch_rate(currency: Text) -> Float needs net` using `net.get` and call it inside a `cell allow [net], timeout 2s, retry 2`."
+    },
+    {
+      "id": "06_env_lookup_fallback",
+      "prompt": "Write a function requiring `env` that reads `API_URL` and falls back to `http://localhost:8080`."
+    },
+    {
+      "id": "07_files_read_guard",
+      "prompt": "Write `load_config(path: Text) -> Text needs files.read` and call it safely inside a cell with `allow [files.read]`."
+    },
+    {
+      "id": "08_panic_recovery_cell",
+      "prompt": "Run `sys.panic(\"boom\")` inside a `cell allow [], timeout 1s, retry 1` and print `err.kind` and `err.attempts` from `Broken(err)`."
+    },
+    {
+      "id": "09_loop_sum_mutable",
+      "prompt": "Use `var total = 0` and a `for` loop over a list of integers to compute and print the sum."
+    },
+    {
+      "id": "10_manifest_host_scope",
+      "prompt": "Write a `vard.toml` allowing only `net:api.stripe.com` for `stripe_sdk` and zero capabilities (`allow = []`) for `date_kit`."
+    }
+  ]
+}

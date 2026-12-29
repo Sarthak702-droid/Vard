@@ -1,0 +1,23 @@
+record User:
+    id: Int
+    name: Text
+    email: Text?
+
+choice PaymentStatus:
+    Pending
+    Paid(receipt_id: Text)
+    Failed(reason: Text)
+
+fn describe(status: PaymentStatus) -> Text:
+    when status:
+        Pending: "waiting"
+        Paid(id): "paid #{id}"
+        Failed(reason): "failed: {reason}"
+
+fn main():
+    u = User(id: 7, name: "Ava", email: none)
+    mail = u.email or "none@vard.dev"
+    terminal.print("{u.name}:{mail}")
+    terminal.print(describe(Pending))
+    terminal.print(describe(Paid("42")))
+    terminal.print(describe(Failed("timeout")))

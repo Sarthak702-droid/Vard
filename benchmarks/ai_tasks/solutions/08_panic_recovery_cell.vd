@@ -1,0 +1,8 @@
+fn main():
+    task = cell allow [], timeout 1s, retry 1:
+        sys.panic("boom")
+    when task:
+        Ok(_):
+            terminal.print("unexpected")
+        Broken(err):
+            terminal.print("kind={err.kind} attempts={err.attempts}")

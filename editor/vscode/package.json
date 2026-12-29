@@ -1,0 +1,39 @@
+{
+  "name": "vard-lang",
+  "displayName": "Vard Language",
+  "description": "Syntax highlighting, inline capability diagnostics, and LSP integration for Vard (.vd).",
+  "version": "0.1.0",
+  "publisher": "vard-lang",
+  "license": "MIT",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Programming Languages"],
+  "activationEvents": ["onLanguage:vard"],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "vard",
+        "aliases": ["Vard", "vard"],
+        "extensions": [".vd"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "vard",
+        "scopeName": "source.vard",
+        "path": "../vard.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Vard",
+      "properties": {
+        "vard.serverPath": {
+          "type": "string",
+          "default": "vard",
+          "description": "Path to the Vard CLI binary used to launch `vard lsp`."
+        }
+      }
+    }
+  }
+}

@@ -2,11 +2,11 @@ use ariadne::{Color, Label, Report, ReportKind, Source};
 use serde::Serialize;
 
 // Vard brand palette (Blueprint Section 2)
-pub const COLOR_VERMILION: Color = Color::RGB(255, 90, 31); // #FF5A1F
-pub const COLOR_EMERALD: Color = Color::RGB(16, 185, 129); // #10B981
-pub const COLOR_CRIMSON: Color = Color::RGB(239, 68, 68); // #EF4444
-pub const COLOR_AMBER: Color = Color::RGB(245, 158, 11); // #F59E0B
-pub const COLOR_SILVER: Color = Color::RGB(154, 163, 176); // #9AA3B0
+pub const COLOR_VERMILION: Color = Color::Rgb(255, 90, 31); // #FF5A1F
+pub const COLOR_EMERALD: Color = Color::Rgb(16, 185, 129); // #10B981
+pub const COLOR_CRIMSON: Color = Color::Rgb(239, 68, 68); // #EF4444
+pub const COLOR_AMBER: Color = Color::Rgb(245, 158, 11); // #F59E0B
+pub const COLOR_SILVER: Color = Color::Rgb(154, 163, 176); // #9AA3B0
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Span {
@@ -151,14 +151,16 @@ impl Diagnostic {
     }
 
     pub fn render(&self, source: &str) -> String {
-        let len = source.len();
-        let start = self.span.start.min(len);
-        let end = self.span.end.max(start).min(len);
-        let range = if start == end && len > 0 {
-            let safe_end = (start + 1).min(len);
-            start..safe_end
+        let start_byte = self.span.start.min(source.len());
+        let end_byte = self.span.end.max(start_byte).min(source.len());
+        let start_char = source[..start_byte].chars().count();
+        let end_char = source[..end_byte].chars().count();
+        let total_chars = source.chars().count();
+        let range = if start_char == end_char && total_chars > 0 {
+            let safe_end = (start_char + 1).min(total_chars);
+            start_char..safe_end
         } else {
-            start..end
+            start_char..end_char
         };
 
         let (kind, accent) = match self.severity {

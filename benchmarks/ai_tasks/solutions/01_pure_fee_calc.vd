@@ -1,0 +1,6 @@
+fn calculate_fee(base: Float, rate: Float) -> Float:
+    base * rate
+
+fn main():
+    fee = calculate_fee(250.0, 0.025)
+    terminal.print("fee={fee}")

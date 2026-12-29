@@ -1,0 +1,6 @@
+fn main():
+    nums = [10, 20, 30, 40]
+    var total = 0
+    for n in nums:
+        total += n
+    terminal.print("sum={total}")

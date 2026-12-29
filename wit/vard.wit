@@ -1,0 +1,47 @@
+// Vard v0.1 — WebAssembly Interface Type (WIT) Contract
+// Enforces deny-by-default capability mediation between Vard modules
+// and sandboxed polyglot WASI 0.2/0.3 components (Rust/C++/Python/Go).
+
+package vard:runtime@0.1.0;
+
+interface net {
+    record response {
+        status: u16,
+        body: string,
+        ok: bool,
+    }
+    get: func(url: string) -> result<response, string>;
+    post: func(url: string, body: string) -> result<response, string>;
+}
+
+interface files-read {
+    read: func(path: string) -> result<string, string>;
+    exists: func(path: string) -> bool;
+    list: func(path: string) -> result<list<string>, string>;
+}
+
+interface files-write {
+    write: func(path: string, content: string) -> result<_, string>;
+    append: func(path: string, content: string) -> result<_, string>;
+    delete: func(path: string) -> result<_, string>;
+}
+
+interface env {
+    get: func(key: string) -> option<string>;
+    has: func(key: string) -> bool;
+    keys: func() -> list<string>;
+}
+
+/// Pure sandboxed plugin world (zero ambient authority)
+world pure-plugin {
+    export invoke: func(payload: string) -> result<string, string>;
+}
+
+/// Capability-gated host world (imports granted selectively via vard.toml)
+world vard-app {
+    import net;
+    import files-read;
+    import files-write;
+    import env;
+    export main: func() -> result<_, string>;
+}

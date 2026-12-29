@@ -1,0 +1,16 @@
+# 04 — Absence of Null & Optional Fallbacks
+
+record Config:
+    host: Text
+    port: Int
+    region: Text?
+
+fn resolve_region(cfg: Config) -> Text:
+    cfg.region or "us-east-1"
+
+fn main():
+    primary = Config(host: "edge-1.internal", port: 8443, region: "eu-central-1")
+    fallback = Config(host: "edge-2.internal", port: 8443, region: none)
+
+    terminal.print("Primary region: {resolve_region(primary)}")
+    terminal.print("Fallback region: {resolve_region(fallback)}")

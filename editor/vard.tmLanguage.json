@@ -1,0 +1,100 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Vard",
+  "scopeName": "source.vard",
+  "fileTypes": ["vd"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#capabilities" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#numbers" },
+    { "include": "#functions" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.number-sign.vard",
+          "match": "#.*$"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.vard",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.vard",
+              "match": "\\\\."
+            },
+            {
+              "name": "meta.embedded.interpolation.vard",
+              "begin": "\\{",
+              "end": "\\}",
+              "patterns": [
+                { "include": "$self" }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "capabilities": {
+      "patterns": [
+        {
+          "name": "keyword.control.capability.vard",
+          "match": "\\b(needs|allow|cell|timeout|retry|fuel)\\b"
+        },
+        {
+          "name": "support.constant.capability.vard",
+          "match": "\\b(net|files\\.read|files\\.write|env)\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.vard",
+          "match": "\\b(fn|var|record|choice|if|elif|else|for|while|in|is|and|or|not|when|return|break|continue)\\b"
+        },
+        {
+          "name": "constant.language.vard",
+          "match": "\\b(true|false|none)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.vard",
+          "match": "\\b(Text|Int|Float|Bool|List|Map|Result|Unit|Json|Response|CellError|Ok|Broken)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.duration.vard",
+          "match": "\\b[0-9]+(ms|s|m)\\b"
+        },
+        {
+          "name": "constant.numeric.vard",
+          "match": "\\b[0-9]+(\\.[0-9]+)?\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.vard",
+          "match": "(?<=\\bfn\\s+)[a-zA-Z_][a-zA-Z0-9_]*"
+        }
+      ]
+    }
+  }
+}

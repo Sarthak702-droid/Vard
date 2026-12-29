@@ -1,0 +1,294 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::process::{Command, Stdio};
+use vard::build_emit::transpile_to_rust;
+use vard::cli::compile_source;
+use vard::lockfile::Lockfile;
+use vard::manifest::{CapabilityPolicy, Manifest};
+use vard::runtime;
+
+fn vard_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_vard")
+}
+
+#[test]
+fn p0_01_blocks_http_302_redirect_ssrf() {
+    let secret = TcpListener::bind("127.0.0.1:0").unwrap();
+    let secret_port = secret.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = secret.accept() {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET",
+            );
+        }
+    });
+
+    let redir = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redir_port = redir.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = redir.accept() {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{secret_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    // Permit only `127.0.0.1`, NOT `localhost`. Dial 127.0.0.1 directly to avoid
+    // Windows resolving `localhost` to closed IPv6 `::1` (~2s WSAECONNREFUSED).
+    // The 302 redirect to `localhost` must be blocked before dialing.
+    let policy = CapabilityPolicy::from_allow_list(&["net:127.0.0.1".to_string()]).unwrap();
+    let src = format!(
+        r#"
+fn fetch() -> Text needs net:
+    net.get("http://127.0.0.1:{redir_port}/start").text
+fn main():
+    t = cell allow [net], timeout 5s:
+        fetch()
+    when t:
+        Ok(v):
+            terminal.print("BREACH={{v}}")
+        Broken(err):
+            terminal.print("BLOCKED={{err.kind}}")
+"#
+    );
+    let unit = compile_source(&src, "redir.vd", &policy);
+    assert!(unit.diagnostics.is_empty());
+    let out = runtime::run_captured(unit.vir.as_ref().unwrap(), &policy).unwrap();
+    assert!(
+        out.stdout.contains("BLOCKED=host_denied"),
+        "expected redirect block, got: {}",
+        out.stdout
+    );
+}
+
+#[test]
+fn p0_02_cell_contains_infinite_recursion() {
+    let src = r#"
+fn boom(n: Int) -> Int:
+    boom(n + 1)
+
+fn main():
+    t = cell allow [], timeout 2s:
+        boom(0)
+    when t:
+        Ok(v):
+            terminal.print("ok={v}")
+        Broken(err):
+            terminal.print("kind={err.kind}")
+"#;
+    let unit = compile_source(src, "rec.vd", &CapabilityPolicy::unrestricted());
+    assert!(unit.diagnostics.is_empty());
+    let out = runtime::run_captured(unit.vir.as_ref().unwrap(), &unit.policy).unwrap();
+    assert!(
+        out.stdout.contains("kind=stack_overflow"),
+        "out: {}",
+        out.stdout
+    );
+}
+
+#[test]
+fn p1_03_manifest_path_scoping_blocks_traversal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let allowed = tmp.path().join("sandbox");
+    std::fs::create_dir_all(&allowed).unwrap();
+    std::fs::write(allowed.join("ok.txt"), "hello").unwrap();
+    let secret = tmp.path().join("secret.txt");
+    std::fs::write(&secret, "nope").unwrap();
+
+    let rule = format!("files.read:{}", allowed.display());
+    let policy = CapabilityPolicy::from_allow_list(&[rule]).unwrap();
+
+    assert!(policy.permits_path(
+        vard::ast::Capability::FilesRead,
+        allowed.join("ok.txt").to_str().unwrap()
+    ));
+    assert!(!policy.permits_path(
+        vard::ast::Capability::FilesRead,
+        allowed.join("../secret.txt").to_str().unwrap()
+    ));
+    assert!(!policy.permits_path(vard::ast::Capability::FilesRead, "/etc/hostname"));
+}
+
+#[test]
+fn p1_04_denies_immutable_collection_index_mutation() {
+    let src = r#"
+fn main():
+    xs = [1, 2, 3]
+    xs[0] = 99
+"#;
+    let unit = compile_source(src, "imm.vd", &CapabilityPolicy::unrestricted());
+    let codes: Vec<_> = unit.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"E0303"), "got {codes:?}");
+}
+
+#[test]
+fn p2_06_consistent_checked_integer_overflow() {
+    let src = r#"
+fn main():
+    a = cell allow []:
+        9223372036854775807 + 1
+    b = cell allow []:
+        -9223372036854775807 - 10
+    c = cell allow []:
+        9223372036854775807 * 2
+    when a:
+        Ok(_): terminal.print("a_ok")
+        Broken(e): terminal.print("a={e.kind}")
+    when b:
+        Ok(_): terminal.print("b_ok")
+        Broken(e): terminal.print("b={e.kind}")
+    when c:
+        Ok(_): terminal.print("c_ok")
+        Broken(e): terminal.print("c={e.kind}")
+"#;
+    let unit = compile_source(src, "ovf.vd", &CapabilityPolicy::unrestricted());
+    let out = runtime::run_captured(unit.vir.as_ref().unwrap(), &unit.policy).unwrap();
+    assert!(out.stdout.contains("a=overflow"), "out: {}", out.stdout);
+    assert!(out.stdout.contains("b=overflow"), "out: {}", out.stdout);
+    assert!(out.stdout.contains("c=overflow"), "out: {}", out.stdout);
+}
+
+#[test]
+fn p2_07_requires_wildcard_for_scalar_when() {
+    let src = r#"
+fn main():
+    x = 5
+    when x:
+        1: terminal.print("one")
+"#;
+    let unit = compile_source(src, "scalar_when.vd", &CapabilityPolicy::unrestricted());
+    let codes: Vec<_> = unit.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"E0304"), "got {codes:?}");
+}
+
+#[test]
+fn p2_08_rust_codegen_compiles_example_03_records_and_choices() {
+    let src = std::fs::read_to_string("examples/03_records_and_choices.vd").unwrap();
+    let unit = compile_source(&src, "ex03.vd", &CapabilityPolicy::unrestricted());
+    assert!(unit.diagnostics.is_empty());
+    let rs = transpile_to_rust(unit.vir.as_ref().unwrap());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rs_path = tmp.path().join("ex03.rs");
+    let bin_path = tmp.path().join("ex03_bin");
+    std::fs::write(&rs_path, &rs).unwrap();
+
+    let comp = Command::new("rustc")
+        .args([rs_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        comp.status.success(),
+        "rustc failed:\n{}\n--- code ---\n{rs}",
+        String::from_utf8_lossy(&comp.stderr)
+    );
+    let run = Command::new(&bin_path).output().unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("Payment finalized with receipt #RCP-9042"), "stdout: {stdout}");
+    assert!(stdout.contains("unassigned@internal.corp"), "stdout: {stdout}");
+}
+
+#[test]
+fn p2_09_vard_check_detects_lockfile_drift() {
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest_str = r#"
+[package]
+name = "app"
+version = "0.1.0"
+vard_version = "0.1.0"
+
+[dependencies]
+date_kit = { version = "1.2.0", allow = [] }
+"#;
+    let m = Manifest::parse(manifest_str).unwrap();
+    let lock = Lockfile::from_manifest(&m);
+    lock.write_to(&tmp.path().join("vard.lock")).unwrap();
+    // Tamper manifest after lock generation
+    std::fs::write(
+        tmp.path().join("vard.toml"),
+        manifest_str.replace("allow = []", "allow = [\"env\"]"),
+    )
+    .unwrap();
+    let vd = tmp.path().join("main.vd");
+    std::fs::write(&vd, "fn main():\n    terminal.print(\"ok\")\n").unwrap();
+
+    let out = Command::new(vard_bin())
+        .args(["check", vd.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("E0501"));
+}
+
+#[test]
+fn p2_10_import_enforces_manifest_dependencies_and_blocks_traversal() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("vard.toml"),
+        "[package]\nname=\"app\"\nversion=\"0.1.0\"\n[dependencies]\ndate_kit = { version = \"1.0.0\", allow = [] }\n",
+    )
+    .unwrap();
+    let bad = tmp.path().join("bad.vd");
+    std::fs::write(&bad, "import rogue_pkg\nfn main():\n    terminal.print(\"hi\")\n").unwrap();
+    let out = Command::new(vard_bin())
+        .args(["check", bad.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("E0402"));
+
+    let trav = tmp.path().join("trav.vd");
+    std::fs::write(&trav, "import \"../evil.vd\"\nfn main():\n    terminal.print(\"hi\")\n").unwrap();
+    let out2 = Command::new(vard_bin())
+        .args(["check", trav.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out2.status.success());
+    assert!(String::from_utf8_lossy(&out2.stderr).contains("E0403"));
+}
+
+#[test]
+fn p2_11_lsp_code_action_and_incremental_sync() {
+    let mut child = Command::new(vard_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let send = |w: &mut std::process::ChildStdin, val: serde_json::Value| {
+        let body = serde_json::to_vec(&val).unwrap();
+        write!(w, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
+        w.write_all(&body).unwrap();
+        w.flush().unwrap();
+    };
+    send(&mut stdin, serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc":"2.0","method":"textDocument/didOpen",
+            "params":{"textDocument":{"uri":"file:///fix.vd","languageId":"vard","version":1,"text":"fn f() -> Text:\n    net.get(\"https://a.com\").text\n"}}
+        }),
+    );
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc":"2.0","id":2,"method":"textDocument/codeAction",
+            "params":{"textDocument":{"uri":"file:///fix.vd"}}
+        }),
+    );
+    send(&mut stdin, serde_json::json!({"jsonrpc":"2.0","id":3,"method":"shutdown"}));
+    send(&mut stdin, serde_json::json!({"jsonrpc":"2.0","method":"exit"}));
+    drop(stdin);
+
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("quickfix"), "missing quickfix: {text}");
+    assert!(text.contains("needs net"), "missing needs net edit: {text}");
+}

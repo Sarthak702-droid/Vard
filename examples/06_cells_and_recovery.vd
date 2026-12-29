@@ -1,0 +1,27 @@
+# 06 — Fault-Isolated Cells with Panic Containment & Recovery
+
+fn risky_plugin(should_crash: Bool) -> Text:
+    if should_crash:
+        sys.panic("unhandled nil dereference inside third-party plugin")
+    "plugin result: OK"
+
+fn main():
+    # Crashed cell does NOT kill the host process!
+    bad = cell allow [], timeout 1s, retry 2:
+        risky_plugin(true)
+
+    when bad:
+        Ok(val):
+            terminal.print("Unexpected success: {val}")
+        Broken(err):
+            terminal.print("Recovered safely after {err.attempts} attempts [{err.kind}]: {err.message}")
+
+    # Host process remains completely operational and uncorrupted
+    good = cell allow [], timeout 1s, retry 0:
+        risky_plugin(false)
+
+    when good:
+        Ok(val):
+            terminal.print("Host healthy — {val}")
+        Broken(err):
+            terminal.print("Failed: {err.message}")

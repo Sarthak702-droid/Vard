@@ -1,0 +1,11 @@
+fn load_config(path: Text) -> Text needs files.read:
+    files.read(path)
+
+fn main():
+    task = cell allow [files.read], timeout 1s:
+        load_config("llms.txt")
+    when task:
+        Ok(text):
+            terminal.print("len={text.len()}")
+        Broken(err):
+            terminal.print("err={err.message}")

@@ -1,0 +1,26 @@
+# 07 — Scoped File System and Environment Capabilities
+
+fn read_hostname() -> Text needs env:
+    env.get("HOSTNAME") or "localhost"
+
+fn inspect_manifest(path: Text) -> Bool needs files.read:
+    files.exists(path)
+
+fn main():
+    host_task = cell allow [env], timeout 1s:
+        read_hostname()
+
+    when host_task:
+        Ok(host):
+            terminal.print("Host: {host}")
+        Broken(err):
+            terminal.print("Env error: {err.message}")
+
+    file_task = cell allow [files.read], timeout 1s:
+        inspect_manifest("llms.txt")
+
+    when file_task:
+        Ok(exists):
+            terminal.print("llms.txt present: {exists}")
+        Broken(err):
+            terminal.print("File error: {err.message}")

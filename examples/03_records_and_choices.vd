@@ -1,0 +1,26 @@
+# 03 — Domain Modeling: Records and Algebraic Choices
+
+record User:
+    id: Int
+    username: Text
+    email: Text?
+
+choice PaymentStatus:
+    Pending
+    Paid(receipt_id: Text)
+    Failed(reason: Text)
+
+fn process_payment(status: PaymentStatus) -> Text:
+    when status:
+        Pending: "Transaction awaiting authorization"
+        Paid(receipt_id): "Payment finalized with receipt #{receipt_id}"
+        Failed(reason): "Transaction rejected: {reason}"
+
+fn main():
+    user = User(id: 1, username: "sarthak", email: none)
+    contact = user.email or "unassigned@internal.corp"
+    terminal.print("User: {user.username} <{contact}>")
+
+    terminal.print(process_payment(Pending))
+    terminal.print(process_payment(Paid("RCP-9042")))
+    terminal.print(process_payment(Failed("insufficient funds")))
