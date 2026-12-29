@@ -119,7 +119,7 @@ impl Value {
             Value::Map(map) => {
                 let inner: Vec<String> = map
                     .iter()
-                    .map(|(k, v)| format!("\"{k}\": {}", v.repr()))
+                    .map(|(k, v)| format!("\"{}\": {}", escape_str(k), v.repr()))
                     .collect();
                 format!("{{{}}}", inner.join(", "))
             }
@@ -146,15 +146,22 @@ impl Value {
                 kind,
                 message,
                 attempts,
-            } => format!("Broken(kind: \"{kind}\", message: \"{message}\", attempts: {attempts})"),
-            Value::Response { status, body, .. } => format!("Response(status: {status}, body: \"{}\")", truncate(body, 60)),
+            } => format!(
+                "Broken(kind: \"{}\", message: \"{}\", attempts: {attempts})",
+                escape_str(kind),
+                escape_str(message)
+            ),
+            Value::Response { status, body, .. } => format!(
+                "Response(status: {status}, body: \"{}\")",
+                escape_str(&truncate(body, 60))
+            ),
             Value::Json(v) => v.to_string(),
         }
     }
 
     pub fn repr(&self) -> String {
         match self {
-            Value::Text(s) => format!("\"{s}\""),
+            Value::Text(s) => format!("\"{}\"", escape_str(s)),
             other => other.display(),
         }
     }
@@ -176,8 +183,8 @@ impl Value {
         match (self, other) {
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a == b,
-            (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
-            (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
+            (Value::Int(a), Value::Float(b)) => int_eq_float(*a, *b),
+            (Value::Float(a), Value::Int(b)) => int_eq_float(*b, *a),
             (Value::Text(a), Value::Text(b)) => a == b,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::None, Value::None) => true,
@@ -888,11 +895,22 @@ impl Vm {
                     (Value::Map(map), key) => {
                         Ok(map.get(&key.display()).cloned().unwrap_or(Value::None))
                     }
-                    (Value::Text(s), Value::Int(i)) => s
-                        .chars()
-                        .nth(i as usize)
-                        .map(|c| Value::Text(c.to_string()))
-                        .ok_or_else(|| RuntimeError::err("index_error", "String index out of bounds")),
+                    (Value::Text(s), Value::Int(i)) => {
+                        let chars: Vec<char> = s.chars().collect();
+                        let actual = if i < 0 {
+                            let idx = (chars.len() as i128) + (i as i128);
+                            if idx < 0 {
+                                return Err(RuntimeError::err("index_error", "String index out of bounds"));
+                            }
+                            idx as usize
+                        } else {
+                            i as usize
+                        };
+                        chars
+                            .get(actual)
+                            .map(|c| Value::Text(c.to_string()))
+                            .ok_or_else(|| RuntimeError::err("index_error", "String index out of bounds"))
+                    }
                     _ => Err(RuntimeError::err("type_error", "Invalid index operation")),
                 }
             }
@@ -1037,6 +1055,34 @@ impl Vm {
                         attempts: 1,
                     });
                 }
+                "CellError" => {
+                    let mut evaled = Vec::with_capacity(args.len());
+                    for (an, ae) in args {
+                        evaled.push((an.clone(), self.eval_expr(ae)?));
+                    }
+                    let find = |field: &str, idx: usize| -> Option<Value> {
+                        evaled
+                            .iter()
+                            .find(|(n, _)| n.as_deref() == Some(field))
+                            .or_else(|| evaled.get(idx).filter(|(n, _)| n.is_none()))
+                            .map(|(_, v)| v.clone())
+                    };
+                    let kind = find("kind", 0)
+                        .map(|v| v.display())
+                        .unwrap_or_else(|| "cell_error".to_string());
+                    let message = find("message", 1)
+                        .map(|v| v.display())
+                        .unwrap_or_default();
+                    let attempts = match find("attempts", 2) {
+                        Some(Value::Int(n)) if n >= 0 => n as u32,
+                        _ => 1,
+                    };
+                    return Ok(Value::Broken {
+                        kind,
+                        message,
+                        attempts,
+                    });
+                }
                 _ => {}
             }
 
@@ -1167,6 +1213,15 @@ impl Vm {
                 let url = args.first().map(|a| a.display()).unwrap_or_default();
                 let body = args.get(1).map(|a| a.display()).unwrap_or_default();
                 self.http_request("POST", &url, Some(&body))
+            }
+            ("net", "request") | ("http", "request") => {
+                let method = args
+                    .first()
+                    .map(|a| a.display().to_ascii_uppercase())
+                    .unwrap_or_else(|| "GET".to_string());
+                let url = args.get(1).map(|a| a.display()).unwrap_or_default();
+                let body = args.get(2).map(|a| a.display());
+                self.http_request(&method, &url, body.as_deref())
             }
             ("files", "read") => {
                 let path = args.first().map(|a| a.display()).unwrap_or_default();
@@ -1500,6 +1555,35 @@ impl Vm {
             attempts: max_attempts,
         }
     }
+}
+
+fn escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Exact mathematical equality between an `i64` and an `f64` (no 2^53 rounding collisions).
+fn int_eq_float(i: i64, f: f64) -> bool {
+    if !f.is_finite() || f.fract() != 0.0 {
+        return false;
+    }
+    // f is an exact integer in binary floating point; compare in i128 range covering i64.
+    const MIN_F: f64 = -9223372036854775808.0; // -2^63 exact in f64
+    const MAX_EXCL_F: f64 = 9223372036854775808.0; // 2^63 exact in f64
+    if f < MIN_F || f >= MAX_EXCL_F {
+        return false;
+    }
+    (f as i64) == i
 }
 
 fn to_f64(v: &Value) -> Result<f64, RuntimeError> {

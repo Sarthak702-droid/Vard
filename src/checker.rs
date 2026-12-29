@@ -307,6 +307,45 @@ impl Checker {
         }
     }
 
+    fn validate_type_expr(&mut self, te: &TypeExpr, span: Span) {
+        match te {
+            TypeExpr::Unit => {}
+            TypeExpr::Optional(inner) => self.validate_type_expr(inner, span),
+            TypeExpr::Named(name) => {
+                let known = matches!(
+                    name.as_str(),
+                    "Int" | "Float" | "Text" | "Bool" | "Unit" | "List" | "Map" | "Json" | "Response" | "CellError"
+                ) || self.records.contains_key(name)
+                    || self.choices.contains_key(name);
+                if !known {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0302",
+                        format!("Unknown type '{name}'"),
+                        &self.file,
+                        span,
+                        format!("Type '{name}' is not a built-in type, record, or choice."),
+                        "Use a valid type name (e.g. Int, Float, Text, Bool, List, Map, Json, Response, CellError) or define it.",
+                    ));
+                }
+            }
+            TypeExpr::Generic(name, args) => {
+                if !matches!(name.as_str(), "List" | "Map" | "Result") {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0302",
+                        format!("Unknown generic type '{name}'"),
+                        &self.file,
+                        span,
+                        format!("Generic type '{name}' is not supported."),
+                        "Use List[T], Map[K, V], or Result[T, E].",
+                    ));
+                }
+                for a in args {
+                    self.validate_type_expr(a, span);
+                }
+            }
+        }
+    }
+
     fn check_program(&mut self, program: &Program) {
         // Verify `import` declarations against manifest capability policy bounds
         for item in &program.items {
@@ -363,6 +402,9 @@ impl Checker {
     fn check_fn_decl(&mut self, f: &FnDecl) {
         self.push_scope();
         for p in &f.params {
+            if let Some(t) = &p.type_ann {
+                self.validate_type_expr(t, p.span);
+            }
             let pty = p
                 .type_ann
                 .as_ref()
@@ -405,6 +447,9 @@ impl Checker {
             }
         }
 
+        if let Some(t) = &f.return_type {
+            self.validate_type_expr(t, f.span);
+        }
         let ret_ty = f
             .return_type
             .as_ref()
@@ -426,7 +471,11 @@ impl Checker {
             // Skip error if the last statement is a return (already checked) or an if with returns
             let last_is_control = matches!(
                 f.body.last().map(|s| &s.kind),
-                Some(StmtKind::Return(_) | StmtKind::If { .. })
+                Some(StmtKind::Return(_))
+                    | Some(StmtKind::If {
+                        else_body: Some(_),
+                        ..
+                    })
             );
             if !last_is_control {
                 self.diagnostics.push(Diagnostic::error(
@@ -643,6 +692,8 @@ impl Checker {
                     if result == Ty::Unit {
                         result = ety;
                     }
+                } else {
+                    result = Ty::Unit;
                 }
                 result
             }
@@ -1234,9 +1285,7 @@ impl Checker {
         }
 
         // Direct call: user function, record constructor, choice variant, or builtin.
-        for a in args {
-            let _ = self.check_expr(&a.value);
-        }
+        let call_arg_tys: Vec<Ty> = args.iter().map(|a| self.check_expr(&a.value)).collect();
 
         if let ExprKind::Ident(name) = &callee.kind {
             // Builtins
@@ -1330,6 +1379,31 @@ impl Checker {
                         "Check the function parameter list.",
                     ));
                 }
+                // Check argument types against declared parameter types
+                for (idx, arg) in args.iter().enumerate() {
+                    let aty = &call_arg_tys[idx];
+                    let param = if let Some(aname) = &arg.name {
+                        sig.params.iter().find(|(pn, _, _)| pn == aname)
+                    } else {
+                        sig.params.get(idx)
+                    };
+                    if let Some((pname, pty, _)) = param {
+                        if *pty != Ty::Unknown && *aty != Ty::Unknown && !aty.is_compatible(pty) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0301",
+                                format!("Argument type mismatch for parameter '{pname}' in '{name}'"),
+                                &self.file,
+                                arg.value.span,
+                                format!(
+                                    "Expected {}, found {}.",
+                                    pty.display(),
+                                    aty.display()
+                                ),
+                                format!("Pass a value of type {} for '{pname}'.", pty.display()),
+                            ));
+                        }
+                    }
+                }
                 // Check capability requirements!
                 for cap in sig.needs {
                     self.require_capability(
@@ -1410,6 +1484,24 @@ impl Checker {
             let arm_ty = self.check_block(&arm.body);
             if result_ty == Ty::Unknown {
                 result_ty = arm_ty;
+            } else if arm_ty != Ty::Unknown
+                && result_ty != Ty::Unit
+                && arm_ty != Ty::Unit
+                && !arm_ty.is_compatible(&result_ty)
+                && !result_ty.is_compatible(&arm_ty)
+            {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0301",
+                    "Incompatible 'when' arm types",
+                    &self.file,
+                    arm.pattern.span,
+                    format!(
+                        "This arm evaluates to {}, expected {}.",
+                        arm_ty.display(),
+                        result_ty.display()
+                    ),
+                    "Return compatible types from all arms of a `when` expression.",
+                ));
             }
             self.pop_scope();
         }
