@@ -9,6 +9,7 @@ const MAX_ACTIVE_CELL_THREADS: usize = 32;
 const MAX_REDIRECTS: usize = 5;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_CELL_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
+const MAX_RANGE_LEN: usize = 1_000_000;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -595,13 +596,23 @@ impl Vm {
                         format!("Cannot reassign immutable binding '{name}'"),
                     ));
                 }
+                let mut charge_bytes = 0usize;
                 entry.value = match op {
                     AssignOp::Assign => value,
-                    AssignOp::AddAssign => eval_binary(BinaryOp::Add, entry.value.clone(), value)?,
+                    AssignOp::AddAssign => {
+                        let out = eval_binary(BinaryOp::Add, entry.value.clone(), value)?;
+                        if matches!(out, Value::Text(_) | Value::List(_)) {
+                            charge_bytes = estimate_value_bytes(&out);
+                        }
+                        out
+                    }
                     AssignOp::SubAssign => eval_binary(BinaryOp::Sub, entry.value.clone(), value)?,
                     AssignOp::MulAssign => eval_binary(BinaryOp::Mul, entry.value.clone(), value)?,
                     AssignOp::DivAssign => eval_binary(BinaryOp::Div, entry.value.clone(), value)?,
                 };
+                if charge_bytes > 0 {
+                    self.charge_memory(charge_bytes)?;
+                }
                 return Ok(());
             }
         }
@@ -878,7 +889,11 @@ impl Vm {
                 }
                 let lv = self.eval_expr(left)?;
                 let rv = self.eval_expr(right)?;
-                eval_binary(*op, lv, rv)
+                let out = eval_binary(*op, lv, rv)?;
+                if matches!(op, BinaryOp::Add) && matches!(out, Value::Text(_) | Value::List(_)) {
+                    self.charge_memory(estimate_value_bytes(&out))?;
+                }
+                Ok(out)
             }
             VirExpr::Member { object, field } => {
                 let obj = self.eval_expr(object)?;
@@ -981,6 +996,52 @@ impl Vm {
             for (_, a) in args {
                 eval_args.push(self.eval_expr(a)?);
             }
+            if matches!(field.as_str(), "replace" | "split" | "join" | "upper" | "lower") {
+                if let (Some(limit), Value::Text(s)) = (self.memory_limit, &obj) {
+                    if field == "replace" {
+                        let from = eval_args.first().map(|a| a.display()).unwrap_or_default();
+                        let to = eval_args.get(1).map(|a| a.display()).unwrap_or_default();
+                        if !from.is_empty() && to.len() > from.len() {
+                            let matches_count = s.matches(&from).count();
+                            let projected = s
+                                .len()
+                                .saturating_add(matches_count.saturating_mul(to.len() - from.len()));
+                            if self.memory_bytes.saturating_add(projected) > limit {
+                                return Err(RuntimeError::err(
+                                    "memory_limit",
+                                    format!("Cell exceeded memory budget ({limit} bytes)"),
+                                ));
+                            }
+                        } else if from.is_empty() {
+                            let projected = s
+                                .len()
+                                .saturating_add((s.chars().count() + 1).saturating_mul(to.len()));
+                            if self.memory_bytes.saturating_add(projected) > limit {
+                                return Err(RuntimeError::err(
+                                    "memory_limit",
+                                    format!("Cell exceeded memory budget ({limit} bytes)"),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let (Some(limit), Value::List(list)) = (self.memory_limit, &obj) {
+                    if field == "join" {
+                        let sep_len = eval_args.first().map(|a| a.display().len()).unwrap_or(0);
+                        let items_bytes: usize = list.iter().map(estimate_value_bytes).sum();
+                        let projected = items_bytes.saturating_add(list.len().saturating_mul(sep_len));
+                        if self.memory_bytes.saturating_add(projected) > limit {
+                            return Err(RuntimeError::err(
+                                "memory_limit",
+                                format!("Cell exceeded memory budget ({limit} bytes)"),
+                            ));
+                        }
+                    }
+                }
+                let res = call_method(obj, field, &eval_args)?;
+                self.charge_memory(estimate_value_bytes(&res))?;
+                return Ok(res);
+            }
             return call_method(obj, field, &eval_args);
         }
 
@@ -1045,7 +1106,22 @@ impl Vm {
                         [Value::Int(s), Value::Int(e)] => (*s, *e),
                         _ => return Err(RuntimeError::err("type_error", "`range` expects 1 or 2 Int arguments")),
                     };
-                    let list = (start..end).map(Value::Int).collect();
+                    let len_i128 = (end as i128).saturating_sub(start as i128).max(0);
+                    if len_i128 > MAX_RANGE_LEN as i128 {
+                        return Err(RuntimeError::err(
+                            "memory_limit",
+                            format!("range() length {len_i128} exceeds maximum allowed ({MAX_RANGE_LEN})"),
+                        ));
+                    }
+                    let len = len_i128 as usize;
+                    self.charge_memory(len.saturating_mul(std::mem::size_of::<Value>()))?;
+                    let mut list = Vec::with_capacity(len);
+                    for (idx, i) in (start..end).enumerate() {
+                        if idx & 1023 == 0 {
+                            self.tick()?;
+                        }
+                        list.push(Value::Int(i));
+                    }
                     return Ok(Value::List(list));
                 }
                 "Ok" => {
@@ -1406,10 +1482,17 @@ impl Vm {
                     }
                 }
             }
-            let timeout = self
-                .deadline
-                .map(|dl| dl.saturating_duration_since(Instant::now()))
-                .unwrap_or(Duration::from_secs(15));
+            let timeout = match self.deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Err(RuntimeError::Timeout(0));
+                    }
+                    dl.duration_since(now)
+                }
+                None => Duration::from_secs(15),
+            };
+
             let agent = ureq::AgentBuilder::new()
                 .redirects(0)
                 .timeout(timeout)
@@ -1522,6 +1605,13 @@ impl Vm {
                         deadline,
                     );
                     worker.cell_depth = next_cell_depth;
+                    let env_bytes: usize = env_clone
+                        .iter()
+                        .map(|(k, v)| k.len() + estimate_value_bytes(&v.value))
+                        .sum();
+                    if let Err(e) = worker.charge_memory(env_bytes) {
+                        return Err(e);
+                    }
                     worker.scopes = vec![env_clone];
                     worker.exec_block(&body_clone)
                 }));
@@ -1552,11 +1642,17 @@ impl Vm {
                 };
             }
 
+            let mut timed_out_still_running = false;
             let wait_result = match timeout_ms {
                 Some(ms) => match rx.recv_timeout(Duration::from_millis(ms)) {
                     Ok(res) => res,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         cancel.store(true, Ordering::Relaxed);
+                        // Give cooperative cancellation a brief window to finish; if stuck in I/O,
+                        // do not spawn retry replacement threads concurrently.
+                        if rx.recv_timeout(Duration::from_millis(50)).is_err() {
+                            timed_out_still_running = true;
+                        }
                         Err(RuntimeError::Timeout(ms))
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1573,8 +1669,15 @@ impl Vm {
                 Err(err) => {
                     last_kind = err.kind().to_string();
                     last_msg = err.message();
-                    if attempt < max_attempts {
+                    if attempt < max_attempts && !timed_out_still_running {
                         continue;
+                    }
+                    if timed_out_still_running {
+                        return Value::Broken {
+                            kind: last_kind,
+                            message: last_msg,
+                            attempts: attempt,
+                        };
                     }
                 }
             }
@@ -1615,6 +1718,37 @@ fn int_eq_float(i: i64, f: f64) -> bool {
         return false;
     }
     (f as i64) == i
+}
+
+fn estimate_value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Text(s) => std::mem::size_of::<Value>() + s.len(),
+        Value::List(items) => {
+            std::mem::size_of::<Value>()
+                + items.iter().map(estimate_value_bytes).sum::<usize>()
+        }
+        Value::Map(map) => {
+            std::mem::size_of::<Value>()
+                + map
+                    .iter()
+                    .map(|(k, val)| k.len() + estimate_value_bytes(val))
+                    .sum::<usize>()
+        }
+        Value::Record { fields, .. } => {
+            std::mem::size_of::<Value>()
+                + fields
+                    .iter()
+                    .map(|(k, val)| k.len() + estimate_value_bytes(val))
+                    .sum::<usize>()
+        }
+        Value::Ok(inner) => std::mem::size_of::<Value>() + estimate_value_bytes(inner),
+        Value::Broken { kind, message, .. } => {
+            std::mem::size_of::<Value>() + kind.len() + message.len()
+        }
+        Value::Response { body, .. } => std::mem::size_of::<Value>() + body.len(),
+        Value::Json(j) => std::mem::size_of::<Value>() + j.to_string().len(),
+        _ => std::mem::size_of::<Value>(),
+    }
 }
 
 fn to_f64(v: &Value) -> Result<f64, RuntimeError> {

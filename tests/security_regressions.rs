@@ -733,3 +733,65 @@ fn p0_17_relative_path_finds_parent_manifest() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn p1_20_blocks_range_and_text_oom_in_cells() {
+    let range_src = r#"
+fn main():
+    t = cell allow [], timeout 2s:
+        range(0, 50000000)
+    when t:
+        Ok(_):
+            terminal.print("UNEXPECTED_OK")
+        Broken(e):
+            terminal.print("RANGE={e.kind}")
+"#;
+    let u = compile_source(range_src, "range_oom.vd", &CapabilityPolicy::unrestricted());
+    assert!(u.diagnostics.is_empty(), "diags: {:?}", u.diagnostics);
+    let out = runtime::run_captured(u.vir.as_ref().unwrap(), &u.policy).unwrap();
+    assert!(
+        out.stdout.contains("RANGE=memory_limit"),
+        "expected memory_limit for huge range(), got: {}",
+        out.stdout
+    );
+
+    let replace_src = r#"
+fn main():
+    t = cell allow [], timeout 2s:
+        var s = "a"
+        var i = 0
+        while i < 16:
+            s = s + s
+            i += 1
+        s.replace("a", "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789")
+    when t:
+        Ok(_):
+            terminal.print("UNEXPECTED_OK")
+        Broken(e):
+            terminal.print("REPLACE={e.kind}")
+"#;
+    let u2 = compile_source(replace_src, "replace_oom.vd", &CapabilityPolicy::unrestricted());
+    assert!(u2.diagnostics.is_empty(), "diags: {:?}", u2.diagnostics);
+    let out2 = runtime::run_captured(u2.vir.as_ref().unwrap(), &u2.policy).unwrap();
+    assert!(
+        out2.stdout.contains("REPLACE=memory_limit"),
+        "expected memory_limit for huge replace(), got: {}",
+        out2.stdout
+    );
+}
+
+#[test]
+fn p1_20_lsp_rejects_oversized_content_length() {
+    let mut child = Command::new(vard_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    write!(stdin, "Content-Length: 999999999\r\n\r\n").unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "LSP should exit cleanly on oversized Content-Length");
+}
