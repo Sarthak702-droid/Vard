@@ -1,6 +1,6 @@
 use crate::ast::*;
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VirProgram {
@@ -26,6 +26,8 @@ pub struct VirRecord {
     pub name: String,
     pub fields: Vec<String>,
     pub optional_fields: BTreeSet<String>,
+    #[serde(default)]
+    pub field_types: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -38,12 +40,16 @@ pub struct VirChoice {
 pub struct VirVariant {
     pub name: String,
     pub fields: Vec<String>,
+    #[serde(default)]
+    pub field_types: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VirFn {
     pub name: String,
     pub params: Vec<VirParam>,
+    #[serde(default)]
+    pub return_type: Option<String>,
     pub effect_boundary: BTreeSet<Capability>,
     pub body: Vec<VirStmt>,
 }
@@ -51,7 +57,21 @@ pub struct VirFn {
 #[derive(Debug, Clone, Serialize)]
 pub struct VirParam {
     pub name: String,
+    #[serde(default)]
+    pub type_ann: Option<String>,
     pub default: Option<VirExpr>,
+}
+
+pub fn format_type_expr(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Named(name) => name.clone(),
+        TypeExpr::Optional(inner) => format!("{}?", format_type_expr(inner)),
+        TypeExpr::Generic(name, args) => {
+            let inner: Vec<String> = args.iter().map(format_type_expr).collect();
+            format!("{name}[{}]", inner.join(", "))
+        }
+        TypeExpr::Unit => "Unit".to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -166,6 +186,7 @@ pub fn lower(program: &Program) -> VirProgram {
         match item {
             Item::RecordDecl(r) => {
                 let mut optional_fields = BTreeSet::new();
+                let mut field_types = BTreeMap::new();
                 let fields = r
                     .fields
                     .iter()
@@ -173,6 +194,7 @@ pub fn lower(program: &Program) -> VirProgram {
                         if matches!(f.type_ann, TypeExpr::Optional(_)) {
                             optional_fields.insert(f.name.clone());
                         }
+                        field_types.insert(f.name.clone(), format_type_expr(&f.type_ann));
                         f.name.clone()
                     })
                     .collect();
@@ -180,6 +202,7 @@ pub fn lower(program: &Program) -> VirProgram {
                     name: r.name.clone(),
                     fields,
                     optional_fields,
+                    field_types,
                 });
             }
             Item::ChoiceDecl(c) => {
@@ -189,6 +212,11 @@ pub fn lower(program: &Program) -> VirProgram {
                     .map(|v| VirVariant {
                         name: v.name.clone(),
                         fields: v.fields.iter().map(|f| f.name.clone()).collect(),
+                        field_types: v
+                            .fields
+                            .iter()
+                            .map(|f| format_type_expr(&f.type_ann))
+                            .collect(),
                     })
                     .collect();
                 choices.push(VirChoice {
@@ -207,13 +235,16 @@ pub fn lower(program: &Program) -> VirProgram {
                     .iter()
                     .map(|p| VirParam {
                         name: p.name.clone(),
+                        type_ann: p.type_ann.as_ref().map(format_type_expr),
                         default: p.default.as_ref().map(|d| ctx.lower_expr(d)),
                     })
                     .collect();
+                let return_type = f.return_type.as_ref().map(format_type_expr);
                 let body = ctx.lower_block(&f.body);
                 functions.push(VirFn {
                     name: f.name.clone(),
                     params,
+                    return_type,
                     effect_boundary,
                     body,
                 });
