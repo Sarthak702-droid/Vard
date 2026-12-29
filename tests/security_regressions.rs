@@ -19,7 +19,9 @@ fn p0_01_blocks_http_302_redirect_ssrf() {
         if let Ok((mut s, _)) = secret.accept() {
             let mut buf = [0u8; 512];
             let _ = s.read(&mut buf);
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nSECRET");
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET",
+            );
         }
     });
 
@@ -30,20 +32,22 @@ fn p0_01_blocks_http_302_redirect_ssrf() {
             let mut buf = [0u8; 512];
             let _ = s.read(&mut buf);
             let resp = format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{secret_port}/secret\r\nContent-Length: 0\r\n\r\n"
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{secret_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             let _ = s.write_all(resp.as_bytes());
         }
     });
 
-    // Permit only `localhost`, NOT `127.0.0.1`. Redirect must be blocked!
-    let policy = CapabilityPolicy::from_allow_list(&["net:localhost".to_string()]).unwrap();
+    // Permit only `127.0.0.1`, NOT `localhost`. Dial 127.0.0.1 directly to avoid
+    // Windows resolving `localhost` to closed IPv6 `::1` (~2s WSAECONNREFUSED).
+    // The 302 redirect to `localhost` must be blocked before dialing.
+    let policy = CapabilityPolicy::from_allow_list(&["net:127.0.0.1".to_string()]).unwrap();
     let src = format!(
         r#"
 fn fetch() -> Text needs net:
-    net.get("http://localhost:{redir_port}/start").text
+    net.get("http://127.0.0.1:{redir_port}/start").text
 fn main():
-    t = cell allow [net], timeout 2s:
+    t = cell allow [net], timeout 5s:
         fetch()
     when t:
         Ok(v):
