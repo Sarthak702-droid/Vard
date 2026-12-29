@@ -1,5 +1,7 @@
 {
-  "comments": { "lineComment": "#" },
+  "comments": {
+    "lineComment": "#"
+  },
   "brackets": [
     ["(", ")"],
     ["[", "]"],
@@ -17,6 +19,9 @@
     ["{", "}"],
     ["\"", "\""]
   ],
+  "folding": {
+    "offSide": true
+  },
   "indentationRules": {
     "increaseIndentPattern": ":\\s*(#.*)?$",
     "decreaseIndentPattern": "^\\s*(elif|else)\\b.*:"

@@ -183,7 +183,7 @@ fn compile_file_with_options(
 
     let found_manifest = Manifest::find_upward(path)?;
     let policy = match &found_manifest {
-        Some((_, manifest)) => manifest.policy()?,
+        Some((manifest_path, manifest)) => manifest.policy_at(manifest_path.parent())?,
         None if allow_all_without_manifest => CapabilityPolicy::unrestricted(),
         None => CapabilityPolicy::from_allow_list(&[])?,
     };
@@ -626,11 +626,16 @@ fn collect_recursive(
     Ok(())
 }
 
+const MAX_UPGRADE_METADATA_BYTES: usize = 1024 * 1024;
+
 fn cmd_upgrade() -> i32 {
+    use std::io::Read;
+
     let current = env!("CARGO_PKG_VERSION");
     println!("Current version: vard v{current}");
     let url = "https://api.github.com/repos/Sarthak702-droid/Vard/releases/latest";
     match ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .get(url)
@@ -638,11 +643,33 @@ fn cmd_upgrade() -> i32 {
         .call()
     {
         Ok(resp) => {
-            if let Ok(body) = resp.into_string() {
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+            let mut buf = Vec::new();
+            let read_ok = resp
+                .into_reader()
+                .take((MAX_UPGRADE_METADATA_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+                .is_ok();
+            if read_ok && buf.len() <= MAX_UPGRADE_METADATA_BYTES {
+                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&buf) {
                     if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
-                        println!("Latest release: {tag}");
-                        return 0;
+                        let safe_tag: String = tag
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                            .collect();
+                        if !safe_tag.is_empty() {
+                            println!("Latest release: {safe_tag}");
+                            let latest = safe_tag.strip_prefix('v').unwrap_or(&safe_tag);
+                            if latest == current {
+                                println!("You are already on the latest version.");
+                            } else if cfg!(windows) {
+                                println!("Upgrade with:");
+                                println!("  irm https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.ps1 | iex");
+                            } else {
+                                println!("Upgrade with:");
+                                println!("  curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.sh | sh");
+                            }
+                            return 0;
+                        }
                     }
                 }
             }
