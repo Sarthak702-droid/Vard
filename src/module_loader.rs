@@ -147,7 +147,7 @@ pub fn resolve_module_graph(
     let canon_entry = canonical_confined_file(entry_path, &canon_root)?;
     let root_policy = match manifest {
         Some(m) => m.policy()?,
-        None => CapabilityPolicy::unrestricted(),
+        None => CapabilityPolicy::from_allow_list(&[])?,
     };
 
     let mut modules: BTreeMap<PathBuf, ResolvedModule> = BTreeMap::new();

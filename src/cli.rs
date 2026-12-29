@@ -33,6 +33,9 @@ pub enum Command {
     Run {
         /// Path to the .vd source file
         file: PathBuf,
+        /// Unsafe opt-in: allow all capabilities when running a standalone file without vard.toml
+        #[arg(long)]
+        allow_all: bool,
     },
     /// Fast static verification of types, capabilities, and manifests
     Check {
@@ -50,6 +53,9 @@ pub enum Command {
         /// Print Stage 4 VIR intermediate representation as JSON
         #[arg(long)]
         emit_vir: bool,
+        /// Unsafe opt-in: allow all capabilities when checking standalone files without vard.toml
+        #[arg(long)]
+        allow_all: bool,
     },
     /// Apply machine-applicable remediation fixes (e.g. missing `needs` clauses)
     Fix {
@@ -58,6 +64,9 @@ pub enum Command {
         /// Show what would change without modifying the file
         #[arg(long)]
         dry_run: bool,
+        /// Unsafe opt-in: allow all capabilities when fixing standalone files without vard.toml
+        #[arg(long)]
+        allow_all: bool,
     },
     /// Format .vd source files using Vard's 4-space style
     Fmt {
@@ -72,6 +81,9 @@ pub enum Command {
         /// Test file or directory (defaults to ./tests)
         #[arg(default_value = "tests")]
         path: PathBuf,
+        /// Unsafe opt-in: allow all capabilities when running standalone tests without vard.toml
+        #[arg(long)]
+        allow_all: bool,
     },
     /// Display a capability nutrition label and add a bounded dependency to vard.toml
     Add {
@@ -100,6 +112,9 @@ pub enum Command {
         /// Target format
         #[arg(long, value_enum, default_value = "vir")]
         target: BuildTarget,
+        /// Unsafe opt-in: allow all capabilities when building a standalone file without vard.toml
+        #[arg(long)]
+        allow_all: bool,
     },
     /// Start the Vard Language Server Protocol endpoint (Phase 3 preview)
     Lsp,
@@ -122,19 +137,66 @@ pub struct CompiledUnit {
     pub policy: CapabilityPolicy,
 }
 
+fn verify_lockfile_diagnostics(manifest_path: &Path, manifest: &Manifest) -> Vec<Diagnostic> {
+    let lock_path = manifest_path.with_file_name("vard.lock");
+    if !lock_path.is_file() {
+        return Vec::new();
+    }
+    match crate::lockfile::Lockfile::load(&lock_path) {
+        Ok(lock) => lock
+            .verify_against(manifest)
+            .into_iter()
+            .map(|drift| {
+                Diagnostic::error(
+                    "E0501",
+                    "Lockfile capability drift detected",
+                    lock_path.display().to_string(),
+                    crate::diagnostics::Span::empty(),
+                    drift,
+                    "Re-run `vard add` to regenerate vard.lock after reviewing capability changes.",
+                )
+            })
+            .collect(),
+        Err(e) => vec![Diagnostic::error(
+            "E0501",
+            "Lockfile capability drift detected",
+            lock_path.display().to_string(),
+            crate::diagnostics::Span::empty(),
+            e,
+            "Fix or regenerate vard.lock before running or building.",
+        )],
+    }
+}
+
 pub fn compile_file(path: &Path) -> Result<CompiledUnit, String> {
+    compile_file_with_options(path, false, true)
+}
+
+fn compile_file_with_options(
+    path: &Path,
+    allow_all_without_manifest: bool,
+    check_lockfile: bool,
+) -> Result<CompiledUnit, String> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
     let file = path.display().to_string();
 
-    let found_manifest = Manifest::find_upward(path);
+    let found_manifest = Manifest::find_upward(path)?;
     let policy = match &found_manifest {
         Some((_, manifest)) => manifest.policy()?,
-        None => CapabilityPolicy::unrestricted(),
+        None if allow_all_without_manifest => CapabilityPolicy::unrestricted(),
+        None => CapabilityPolicy::from_allow_list(&[])?,
     };
 
     let mut unit = compile_source(&source, &file, &policy);
-    if let Some((_, manifest)) = &found_manifest {
+    if let Some((manifest_path, manifest)) = &found_manifest {
+        if check_lockfile {
+            let lock_diags = verify_lockfile_diagnostics(manifest_path, manifest);
+            if !lock_diags.is_empty() {
+                unit.diagnostics.extend(lock_diags);
+                unit.vir = None;
+            }
+        }
         for item in &unit.program.items {
             if let crate::ast::Item::Import { module, span } = item {
                 if !module.contains('/') && !module.ends_with(".vd") {
@@ -187,17 +249,18 @@ pub fn execute(cli: Cli) -> i32 {
                 1
             }
         },
-        Command::Run { file } => cmd_run(&file),
+        Command::Run { file, allow_all } => cmd_run(&file, allow_all),
         Command::Check {
             path,
             json,
             emit_tokens,
             emit_ast,
             emit_vir,
-        } => cmd_check(&path, json, emit_tokens, emit_ast, emit_vir),
-        Command::Fix { file, dry_run } => cmd_fix(&file, dry_run),
+            allow_all,
+        } => cmd_check(&path, json, emit_tokens, emit_ast, emit_vir, allow_all),
+        Command::Fix { file, dry_run, allow_all } => cmd_fix(&file, dry_run, allow_all),
         Command::Fmt { path, check } => cmd_fmt(&path, check),
-        Command::Test { path } => cmd_test(&path),
+        Command::Test { path, allow_all } => cmd_test(&path, allow_all),
         Command::Add {
             pkg,
             version,
@@ -205,9 +268,14 @@ pub fn execute(cli: Cli) -> i32 {
             path,
             yes,
         } => {
-            let manifest_path = Manifest::find_upward(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-                .map(|(p, _)| p)
-                .unwrap_or_else(|| PathBuf::from("vard.toml"));
+            let manifest_path = match Manifest::find_upward(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))) {
+                Ok(Some((p, _))) => p,
+                Ok(None) => PathBuf::from("vard.toml"),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            };
             match scaffold::add_dependency(&manifest_path, &pkg, &version, &allow, path, yes) {
                 Ok(()) => 0,
                 Err(e) => {
@@ -216,14 +284,14 @@ pub fn execute(cli: Cli) -> i32 {
                 }
             }
         }
-        Command::Build { file, out, target } => cmd_build(&file, out.as_deref(), target),
+        Command::Build { file, out, target, allow_all } => cmd_build(&file, out.as_deref(), target, allow_all),
         Command::Lsp => crate::lsp::run_stdio_server(),
         Command::Upgrade => cmd_upgrade(),
     }
 }
 
-fn cmd_run(file: &Path) -> i32 {
-    let unit = match compile_file(file) {
+fn cmd_run(file: &Path, allow_all: bool) -> i32 {
+    let unit = match compile_file_with_options(file, allow_all, true) {
         Ok(u) => u,
         Err(e) => {
             eprintln!("error: {e}");
@@ -258,6 +326,7 @@ fn cmd_check(
     emit_tokens: bool,
     emit_ast: bool,
     emit_vir: bool,
+    allow_all: bool,
 ) -> i32 {
     let files = match collect_vd_files(path) {
         Ok(f) => f,
@@ -273,41 +342,29 @@ fn cmd_check(
     }
 
     let mut had_error = false;
-    // #9: Verify vard.lock integrity/capability drift when present
-    if let Some((manifest_path, manifest)) = Manifest::find_upward(path) {
-        let lock_path = manifest_path.with_file_name("vard.lock");
-        if lock_path.is_file() {
-            match crate::lockfile::Lockfile::load(&lock_path) {
-                Ok(lock) => {
-                    let drifts = lock.verify_against(&manifest);
-                    if !drifts.is_empty() {
-                        had_error = true;
-                        for drift in drifts {
-                            if json {
-                                let d = Diagnostic::error(
-                                    "E0501",
-                                    "Lockfile capability drift detected",
-                                    lock_path.display().to_string(),
-                                    crate::diagnostics::Span::empty(),
-                                    drift,
-                                    "Re-run `vard add` to regenerate vard.lock after reviewing capability changes.",
-                                );
-                                println!("{}", d.to_json_line(""));
-                            } else {
-                                eprintln!("error [E0501]: {drift}");
-                            }
-                        }
+    // #9: Verify vard.lock integrity/capability drift when present (fail-closed on corrupt vard.toml)
+    match Manifest::find_upward(path) {
+        Ok(Some((manifest_path, manifest))) => {
+            let lock_diags = verify_lockfile_diagnostics(&manifest_path, &manifest);
+            if !lock_diags.is_empty() {
+                had_error = true;
+                for d in lock_diags {
+                    if json {
+                        println!("{}", d.to_json_line(""));
+                    } else {
+                        eprintln!("error [{}]: {}", d.code, d.context);
                     }
-                }
-                Err(e) => {
-                    eprintln!("error [E0501]: {e}");
-                    had_error = true;
                 }
             }
         }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
     }
     for file in files {
-        let unit = match compile_file(&file) {
+        let unit = match compile_file_with_options(&file, allow_all, false) {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -347,8 +404,8 @@ fn cmd_check(
     if had_error { 1 } else { 0 }
 }
 
-fn cmd_fix(file: &Path, dry_run: bool) -> i32 {
-    let unit = match compile_file(file) {
+fn cmd_fix(file: &Path, dry_run: bool, allow_all: bool) -> i32 {
+    let unit = match compile_file_with_options(file, allow_all, true) {
         Ok(u) => u,
         Err(e) => {
             eprintln!("error: {e}");
@@ -421,7 +478,7 @@ fn cmd_fmt(path: &Path, check_only: bool) -> i32 {
     }
 }
 
-fn cmd_test(path: &Path) -> i32 {
+fn cmd_test(path: &Path, allow_all: bool) -> i32 {
     let files = match collect_vd_files(path) {
         Ok(f) => f,
         Err(e) => {
@@ -439,7 +496,7 @@ fn cmd_test(path: &Path) -> i32 {
     let mut failed = 0usize;
 
     for file in files {
-        let unit = match compile_file(&file) {
+        let unit = match compile_file_with_options(&file, allow_all, true) {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("\x1b[38;2;239;68;68m✗\x1b[0m {} — {e}", file.display());
@@ -486,8 +543,8 @@ fn cmd_test(path: &Path) -> i32 {
     if failed > 0 { 1 } else { 0 }
 }
 
-fn cmd_build(file: &Path, out: Option<&Path>, target: BuildTarget) -> i32 {
-    let unit = match compile_file(file) {
+fn cmd_build(file: &Path, out: Option<&Path>, target: BuildTarget, allow_all: bool) -> i32 {
+    let unit = match compile_file_with_options(file, allow_all, true) {
         Ok(u) => u,
         Err(e) => {
             eprintln!("error: {e}");

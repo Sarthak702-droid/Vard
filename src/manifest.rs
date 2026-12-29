@@ -258,20 +258,30 @@ impl Manifest {
         toml::from_str(toml_str).map_err(|e| format!("Invalid vard.toml: {e}"))
     }
 
-    pub fn find_upward(start: &Path) -> Option<(PathBuf, Self)> {
-        let mut dir = if start.is_file() {
-            start.parent()?.to_path_buf()
+    pub fn find_upward(start: &Path) -> Result<Option<(PathBuf, Self)>, String> {
+        let abs_start = if start.is_absolute() {
+            start.to_path_buf()
+        } else if let Ok(cwd) = std::env::current_dir() {
+            normalize_lexical(&cwd.join(start))
         } else {
             start.to_path_buf()
+        };
+        let mut dir = if abs_start.is_file() {
+            match abs_start.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                _ => return Ok(None),
+            }
+        } else {
+            abs_start
         };
         loop {
             let candidate = dir.join("vard.toml");
             if candidate.is_file() {
-                let manifest = Self::load(&candidate).ok()?;
-                return Some((candidate, manifest));
+                let manifest = Self::load(&candidate)?;
+                return Ok(Some((candidate, manifest)));
             }
             if !dir.pop() {
-                return None;
+                return Ok(None);
             }
         }
     }
@@ -279,7 +289,7 @@ impl Manifest {
     pub fn policy(&self) -> Result<CapabilityPolicy, String> {
         match &self.capabilities {
             Some(caps) => CapabilityPolicy::from_allow_list(&caps.allow),
-            None => Ok(CapabilityPolicy::unrestricted()),
+            None => CapabilityPolicy::from_allow_list(&[]),
         }
     }
 
