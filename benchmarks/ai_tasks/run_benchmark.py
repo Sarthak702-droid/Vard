@@ -3,6 +3,8 @@
 
 Scores a directory of `.vd`/`.toml` solution files against `vard check --json`,
 `vard run`, and explicit expected outputs defined in `tasks.json`.
+Each `.vd` task runs in an isolated temporary directory with a least-privilege
+`vard.toml` (matching Vard's fail-closed deny-by-default policy).
 HTTP tasks with `mock_http` metadata are executed against a local loopback
 mock server using a temporary rewritten copy so solution files stay untouched.
 """
@@ -11,6 +13,7 @@ import http.server
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,58 +66,99 @@ def verify_output(stdout: str, spec: dict) -> tuple[bool, str]:
     return True, ""
 
 
+def write_task_manifest(tmp_dir: Path, allow: list[str]) -> None:
+    allow_toml = ", ".join(json.dumps(item) for item in allow)
+    manifest = (
+        '[package]\n'
+        'name = "bench_task"\n'
+        'version = "0.1.0"\n'
+        'vard_version = "0.1.0"\n\n'
+        '[capabilities]\n'
+        f'allow = [{allow_toml}]\n'
+    )
+    (tmp_dir / "vard.toml").write_text(manifest, encoding="utf-8")
+
+
 def run_vd_task(path: Path, bin_path: str, spec: dict) -> dict:
-    chk = subprocess.run([bin_path, "check", "--json", str(path)], capture_output=True, text=True)
-    check_ok = chk.returncode == 0
+    resolved_bin = str(Path(bin_path).resolve()) if not Path(bin_path).is_absolute() else bin_path
+    allow = list(spec.get("manifest_allow", []))
+    repo_root = Path(__file__).resolve().parents[2]
+    check_ok = False
     run_ok = False
     output_ok = False
     out = ""
     err = ""
 
-    if check_ok:
-        mock = spec.get("mock_http")
-        if mock:
-            server, port = start_mock_server(mock["path"], mock["json"])
-            try:
-                src = path.read_text().replace(mock["replace_host"], f"http://127.0.0.1:{port}")
-                with tempfile.NamedTemporaryFile("w", suffix=".vd", delete=False) as tmp:
-                    tmp.write(src)
-                    tmp_path = Path(tmp.name)
+    with tempfile.TemporaryDirectory(prefix=f"vard-bench-{path.stem}-") as tmp:
+        tmp_dir = Path(tmp)
+        write_task_manifest(tmp_dir, allow)
+        for rel in spec.get("stage_files", []):
+            src_asset = repo_root / rel
+            if src_asset.is_file():
+                dst = tmp_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_asset, dst)
+
+        staged = tmp_dir / path.name
+        shutil.copy2(path, staged)
+
+        chk = subprocess.run(
+            [resolved_bin, "check", "--json", str(staged)],
+            capture_output=True,
+            text=True,
+            cwd=tmp_dir,
+        )
+        check_ok = chk.returncode == 0
+
+        if check_ok:
+            mock = spec.get("mock_http")
+            if mock:
+                server, port = start_mock_server(mock["path"], mock["json"])
                 try:
+                    # Scope mock run strictly to loopback IP
+                    mock_allow = [
+                        "net:127.0.0.1" if item == "net" else item for item in allow
+                    ]
+                    write_task_manifest(tmp_dir, mock_allow)
+                    src = path.read_text(encoding="utf-8").replace(
+                        mock["replace_host"], f"http://127.0.0.1:{port}"
+                    )
+                    staged_run = tmp_dir / f"run_{path.name}"
+                    staged_run.write_text(src, encoding="utf-8")
                     run = subprocess.run(
-                        [bin_path, "run", str(tmp_path)],
+                        [resolved_bin, "run", str(staged_run)],
                         capture_output=True,
                         text=True,
                         timeout=5,
+                        cwd=tmp_dir,
                     )
                     run_ok = run.returncode == 0
                     out = run.stdout.strip()
                     err = run.stderr.strip()
                 finally:
-                    tmp_path.unlink(missing_ok=True)
-            finally:
-                server.shutdown()
-                server.server_close()
-        else:
-            env = os.environ.copy()
-            env.pop("API_URL", None)
-            run = subprocess.run(
-                [bin_path, "run", str(path)],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                env=env,
-            )
-            run_ok = run.returncode == 0
-            out = run.stdout.strip()
-            err = run.stderr.strip()
+                    server.shutdown()
+                    server.server_close()
+            else:
+                env = os.environ.copy()
+                env.pop("API_URL", None)
+                run = subprocess.run(
+                    [resolved_bin, "run", str(staged)],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    env=env,
+                    cwd=tmp_dir,
+                )
+                run_ok = run.returncode == 0
+                out = run.stdout.strip()
+                err = run.stderr.strip()
 
-        if run_ok:
-            output_ok, mismatch = verify_output(out, spec)
-            if not output_ok:
-                err = mismatch
-    else:
-        err = chk.stderr.strip() or chk.stdout.strip()
+            if run_ok:
+                output_ok, mismatch = verify_output(out, spec)
+                if not output_ok:
+                    err = mismatch
+        else:
+            err = chk.stderr.strip() or chk.stdout.strip()
 
     passed = check_ok and run_ok and output_ok
     result = {

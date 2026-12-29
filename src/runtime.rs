@@ -1923,9 +1923,7 @@ impl Vm {
                         .iter()
                         .map(|(k, v)| k.len() + estimate_value_bytes(&v.value))
                         .sum();
-                    if let Err(e) = worker.charge_memory(env_bytes) {
-                        return Err(e);
-                    }
+                    worker.charge_memory(env_bytes)?;
                     worker.scopes = vec![env_clone];
                     worker.exec_block(&body_clone)
                 }));
