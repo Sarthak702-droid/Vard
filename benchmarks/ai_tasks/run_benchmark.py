@@ -1,20 +1,168 @@
 #!/usr/bin/env python3
 """Reusable Layer 5 AI Ergonomics Benchmark runner for Vard v0.1.
 
-Scores a directory of `.vd` solution files generated from `llms.txt` against
-`vard check --json` and `vard run` (excluding external-host network tasks).
+Scores a directory of `.vd`/`.toml` solution files against `vard check --json`,
+`vard run`, and explicit expected outputs defined in `tasks.json`.
+HTTP tasks with `mock_http` metadata are executed against a local loopback
+mock server using a temporary rewritten copy so solution files stay untouched.
 """
 import argparse
+import http.server
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
+import threading
+import tomllib
 from pathlib import Path
+
+
+def load_task_specs(tasks_path: Path) -> dict[str, dict]:
+    if not tasks_path.is_file():
+        return {}
+    data = json.loads(tasks_path.read_text())
+    return {t["id"]: t for t in data.get("tasks", [])}
+
+
+def start_mock_server(expected_path: str, payload: dict):
+    body = json.dumps(payload).encode("utf-8")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == expected_path:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, port
+
+
+def verify_output(stdout: str, spec: dict) -> tuple[bool, str]:
+    if "expected_stdout" in spec:
+        want = spec["expected_stdout"]
+        if stdout != want:
+            return False, f"stdout mismatch: expected {want!r}, got {stdout!r}"
+    if "expected_stdout_regex" in spec:
+        pat = spec["expected_stdout_regex"]
+        if re.search(pat, stdout) is None:
+            return False, f"stdout {stdout!r} did not match /{pat}/"
+    return True, ""
+
+
+def run_vd_task(path: Path, bin_path: str, spec: dict) -> dict:
+    chk = subprocess.run([bin_path, "check", "--json", str(path)], capture_output=True, text=True)
+    check_ok = chk.returncode == 0
+    run_ok = False
+    output_ok = False
+    out = ""
+    err = ""
+
+    if check_ok:
+        mock = spec.get("mock_http")
+        if mock:
+            server, port = start_mock_server(mock["path"], mock["json"])
+            try:
+                src = path.read_text().replace(mock["replace_host"], f"http://127.0.0.1:{port}")
+                with tempfile.NamedTemporaryFile("w", suffix=".vd", delete=False) as tmp:
+                    tmp.write(src)
+                    tmp_path = Path(tmp.name)
+                try:
+                    run = subprocess.run(
+                        [bin_path, "run", str(tmp_path)],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    run_ok = run.returncode == 0
+                    out = run.stdout.strip()
+                    err = run.stderr.strip()
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+            finally:
+                server.shutdown()
+                server.server_close()
+        else:
+            env = os.environ.copy()
+            env.pop("API_URL", None)
+            run = subprocess.run(
+                [bin_path, "run", str(path)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env=env,
+            )
+            run_ok = run.returncode == 0
+            out = run.stdout.strip()
+            err = run.stderr.strip()
+
+        if run_ok:
+            output_ok, mismatch = verify_output(out, spec)
+            if not output_ok:
+                err = mismatch
+    else:
+        err = chk.stderr.strip() or chk.stdout.strip()
+
+    passed = check_ok and run_ok and output_ok
+    result = {
+        "task": path.name,
+        "check_pass": check_ok,
+        "run_pass": run_ok,
+        "output_pass": output_ok,
+        "stdout": out,
+    }
+    if err and not passed:
+        result["error"] = err
+    return result
+
+
+def run_toml_task(path: Path, spec: dict) -> dict:
+    try:
+        data = tomllib.loads(path.read_text())
+        ok = "package" in data and "dependencies" in data
+        err = ""
+        if ok and "expected_dependencies" in spec:
+            deps = data["dependencies"]
+            for pkg, expected_allow in spec["expected_dependencies"].items():
+                if pkg not in deps:
+                    ok = False
+                    err = f"missing dependency '{pkg}'"
+                    break
+                actual = deps[pkg].get("allow", []) if isinstance(deps[pkg], dict) else []
+                if actual != expected_allow:
+                    ok = False
+                    err = f"dependency '{pkg}' allow mismatch: expected {expected_allow!r}, got {actual!r}"
+                    break
+        out = "TOML validated" if ok else err
+    except Exception as exc:
+        ok = False
+        out = str(exc)
+    return {
+        "task": path.name,
+        "check_pass": ok,
+        "run_pass": ok,
+        "output_pass": ok,
+        "stdout": out,
+    }
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--solutions", default="benchmarks/ai_tasks/solutions")
+    ap.add_argument("--tasks", default="benchmarks/ai_tasks/tasks.json")
     ap.add_argument("--bin", default="target/debug/vard")
     ap.add_argument("--out", default="benchmarks/ai_tasks/results.json")
     args = ap.parse_args()
@@ -24,34 +172,18 @@ def main() -> int:
         print(f"Solutions directory not found: {sol_dir}", file=sys.stderr)
         return 1
 
+    specs = load_task_specs(Path(args.tasks))
     results = []
     for path in sorted(sol_dir.iterdir()):
+        spec = specs.get(path.stem, {})
         if path.suffix == ".vd":
-            chk = subprocess.run([args.bin, "check", "--json", str(path)], capture_output=True, text=True)
-            check_ok = chk.returncode == 0
-            run_ok = None
-            out = ""
-            if check_ok and "exchange.internal" not in path.read_text():
-                run = subprocess.run([args.bin, "run", str(path)], capture_output=True, text=True, timeout=5)
-                run_ok = run.returncode == 0
-                out = run.stdout.strip()
-            elif check_ok:
-                run_ok = True
-                out = "(check-only: mock external host)"
-            results.append({"task": path.name, "check_pass": check_ok, "run_pass": run_ok, "stdout": out})
+            results.append(run_vd_task(path, args.bin, spec))
         elif path.suffix == ".toml":
-            try:
-                import tomllib
-                data = tomllib.loads(path.read_text())
-                ok = "package" in data and "dependencies" in data
-            except Exception as e:
-                ok = False
-                out = str(e)
-            else:
-                out = "TOML validated"
-            results.append({"task": path.name, "check_pass": ok, "run_pass": ok, "stdout": out})
+            results.append(run_toml_task(path, spec))
 
-    passed = sum(1 for r in results if r["check_pass"])
+    passed = sum(
+        1 for r in results if r["check_pass"] and r["run_pass"] and r["output_pass"]
+    )
     report = {"passed": passed, "total": len(results), "results": results}
     Path(args.out).write_text(json.dumps(report, indent=2) + "\n")
     print(f"Layer 5 AI Benchmark: {passed}/{len(results)} passed -> {args.out}")

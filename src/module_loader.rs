@@ -146,7 +146,7 @@ pub fn resolve_module_graph(
         .map_err(|e| format!("Failed to canonicalize root '{}': {e}", root_dir.display()))?;
     let canon_entry = canonical_confined_file(entry_path, &canon_root)?;
     let root_policy = match manifest {
-        Some(m) => m.policy()?,
+        Some(m) => m.policy_at(Some(&canon_root))?,
         None => CapabilityPolicy::from_allow_list(&[])?,
     };
 
@@ -284,7 +284,7 @@ fn resolve_import_target(
     }
 
     if let Some(m) = manifest {
-        if let Some(dep_policy) = m.dependency_policy(module)? {
+        if let Some(dep_policy) = m.dependency_policy_at(module, Some(canon_root))? {
             let attenuated = attenuate_policy(parent_policy, &dep_policy);
             if let Some(crate::manifest::DependencySpec::Detailed(d)) = m.dependencies.get(module) {
                 if let Some(rel) = &d.path {

@@ -735,6 +735,192 @@ fn p0_17_relative_path_finds_parent_manifest() {
 }
 
 #[test]
+fn p0_19_blocks_dangling_symlink_escape_and_anchors_roots_to_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    let sandbox = proj.join("sandbox");
+    let outside = tmp.path().join("outside");
+    let other_cwd = tmp.path().join("other_cwd");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&other_cwd).unwrap();
+
+    // Ambiguous bare + scoped rule must fail policy parsing
+    assert!(CapabilityPolicy::from_allow_list(&[
+        "files.read".to_string(),
+        "files.read:./sandbox".to_string(),
+    ])
+    .is_err());
+
+    // Dangling symlink inside sandbox pointing to non-existent file outside sandbox
+    #[cfg(unix)]
+    {
+        let dangling_link = sandbox.join("escape_link");
+        let outside_target = outside.join("pwned.txt");
+        std::os::unix::fs::symlink(&outside_target, &dangling_link).unwrap();
+
+        let policy = CapabilityPolicy::from_allow_list_with_base(
+            &[format!("files.write:{}", sandbox.display())],
+            Some(&proj),
+        )
+        .unwrap();
+        assert!(
+            !policy.permits_path(
+                vard::ast::Capability::FilesWrite,
+                dangling_link.to_str().unwrap()
+            ),
+            "dangling symlink escaping sandbox must be denied"
+        );
+        assert!(!outside_target.exists());
+    }
+
+    // Relative files.read:./sandbox must anchor to vard.toml dir, not cwd!
+    std::fs::write(sandbox.join("data.txt"), "hello_sandbox").unwrap();
+    std::fs::write(
+        proj.join("vard.toml"),
+        "[package]\nname = \"fs\"\nversion = \"0.1.0\"\n[capabilities]\nallow = [\"files.read:./sandbox\"]\n",
+    )
+    .unwrap();
+    let main_vd = proj.join("main.vd");
+    std::fs::write(
+        &main_vd,
+        format!(
+            "fn main() needs files.read:\n    terminal.print(files.read(\"{}\"))\n",
+            sandbox.join("data.txt").to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let out = Command::new(vard_bin())
+        .current_dir(&other_cwd)
+        .args(["run", main_vd.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("hello_sandbox"),
+        "expected manifest-relative root to work from different cwd: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn p0_19_rejects_oversized_file_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let big = tmp.path().join("big.txt");
+    let data = vec![b'x'; 8 * 1024 * 1024 + 16];
+    std::fs::write(&big, &data).unwrap();
+    let policy = CapabilityPolicy::from_allow_list(&[format!("files.read:{}", tmp.path().display())]).unwrap();
+    let src = format!(
+        r#"
+fn read_big() -> Text needs files.read:
+    files.read("{}")
+fn main():
+    t = cell allow [files.read], timeout 5s:
+        read_big()
+    when t:
+        Ok(_):
+            terminal.print("UNEXPECTED_OK")
+        Broken(e):
+            terminal.print("BLOCKED={{e.kind}}")
+"#,
+        big.to_string_lossy().replace('\\', "/")
+    );
+    let unit = compile_source(&src, "big_read.vd", &policy);
+    assert!(unit.diagnostics.is_empty(), "diags: {:?}", unit.diagnostics);
+    let out = runtime::run_captured(unit.vir.as_ref().unwrap(), &policy).unwrap();
+    assert!(
+        out.stdout.contains("BLOCKED=memory_limit"),
+        "expected memory_limit on oversized file read, got: {}",
+        out.stdout
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn p0_19_files_delete_removes_symlink_not_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sandbox = tmp.path().join("sandbox");
+    let target = tmp.path().join("keep.txt");
+    let link = sandbox.join("alias.txt");
+    std::fs::create_dir_all(&sandbox).unwrap();
+    std::fs::write(&target, "precious").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let policy = CapabilityPolicy::from_allow_list(&[format!("files.write:{}", sandbox.display())]).unwrap();
+    let src = format!(
+        "fn main() needs files.write:\n    files.delete(\"{}\")\n",
+        link.to_string_lossy().replace('\\', "/")
+    );
+    let unit = compile_source(&src, "del_link.vd", &policy);
+    assert!(unit.diagnostics.is_empty(), "diags: {:?}", unit.diagnostics);
+    runtime::run_captured(unit.vir.as_ref().unwrap(), &policy).unwrap();
+    assert!(!link.exists() && std::fs::symlink_metadata(&link).is_err(), "symlink should be removed");
+    assert!(target.exists(), "symlink target must be preserved");
+}
+
+#[test]
+fn p1_20_blocks_range_and_text_oom_in_cells() {
+    let range_src = r#"
+fn main():
+    t = cell allow [], timeout 2s:
+        range(0, 50000000)
+    when t:
+        Ok(_):
+            terminal.print("UNEXPECTED_OK")
+        Broken(e):
+            terminal.print("RANGE={e.kind}")
+"#;
+    let u = compile_source(range_src, "range_oom.vd", &CapabilityPolicy::unrestricted());
+    assert!(u.diagnostics.is_empty(), "diags: {:?}", u.diagnostics);
+    let out = runtime::run_captured(u.vir.as_ref().unwrap(), &u.policy).unwrap();
+    assert!(
+        out.stdout.contains("RANGE=memory_limit"),
+        "expected memory_limit for huge range(), got: {}",
+        out.stdout
+    );
+
+    let replace_src = r#"
+fn main():
+    t = cell allow [], timeout 2s:
+        var s = "a"
+        var i = 0
+        while i < 16:
+            s = s + s
+            i += 1
+        s.replace("a", "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789")
+    when t:
+        Ok(_):
+            terminal.print("UNEXPECTED_OK")
+        Broken(e):
+            terminal.print("REPLACE={e.kind}")
+"#;
+    let u2 = compile_source(replace_src, "replace_oom.vd", &CapabilityPolicy::unrestricted());
+    assert!(u2.diagnostics.is_empty(), "diags: {:?}", u2.diagnostics);
+    let out2 = runtime::run_captured(u2.vir.as_ref().unwrap(), &u2.policy).unwrap();
+    assert!(
+        out2.stdout.contains("REPLACE=memory_limit"),
+        "expected memory_limit for huge replace(), got: {}",
+        out2.stdout
+    );
+}
+
+#[test]
+fn p1_20_lsp_rejects_oversized_content_length() {
+    let mut child = Command::new(vard_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    write!(stdin, "Content-Length: 999999999\r\n\r\n").unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "LSP should exit cleanly on oversized Content-Length");
+}
+
+#[test]
 fn p1_21_handles_i64_min_deep_nesting_empty_tokens_and_short_lockfile_hash() {
     // 1. i64::MIN arithmetic must not panic in VIR folding or runtime
     let src = r#"

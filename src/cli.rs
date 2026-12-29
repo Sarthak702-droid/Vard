@@ -183,7 +183,7 @@ fn compile_file_with_options(
 
     let found_manifest = Manifest::find_upward(path)?;
     let policy = match &found_manifest {
-        Some((_, manifest)) => manifest.policy()?,
+        Some((manifest_path, manifest)) => manifest.policy_at(manifest_path.parent())?,
         None if allow_all_without_manifest => CapabilityPolicy::unrestricted(),
         None => CapabilityPolicy::from_allow_list(&[])?,
     };
@@ -199,18 +199,19 @@ fn compile_file_with_options(
         }
         for item in &unit.program.items {
             if let crate::ast::Item::Import { module, span } = item {
-                if !module.contains('/') && !module.ends_with(".vd") {
-                    if manifest.dependency_policy(module)?.is_none() {
-                        unit.diagnostics.push(Diagnostic::error(
-                            "E0402",
-                            format!("Undeclared dependency import '{module}'"),
-                            &unit.file,
-                            *span,
-                            format!("Module '{module}' is not declared under [dependencies] in vard.toml."),
-                            format!("Add `{module} = {{ version = \"0.1.0\", allow = [] }}` via `vard add {module}`."),
-                        ));
-                        unit.vir = None;
-                    }
+                if !module.contains('/')
+                    && !module.ends_with(".vd")
+                    && manifest.dependency_policy(module)?.is_none()
+                {
+                    unit.diagnostics.push(Diagnostic::error(
+                        "E0402",
+                        format!("Undeclared dependency import '{module}'"),
+                        &unit.file,
+                        *span,
+                        format!("Module '{module}' is not declared under [dependencies] in vard.toml."),
+                        format!("Add `{module} = {{ version = \"0.1.0\", allow = [] }}` via `vard add {module}`."),
+                    ));
+                    unit.vir = None;
                 }
             }
         }
@@ -517,11 +518,28 @@ fn cmd_test(path: &Path, allow_all: bool) -> i32 {
             continue;
         };
 
-        match runtime::run_captured(&vir_prog, &unit.policy) {
-            Ok(out) => {
+        let res = runtime::run_captured_isolated(&vir_prog, &unit.policy);
+        match res.outcome {
+            Ok(runtime::Value::Broken {
+                kind,
+                message,
+                attempts,
+            }) => {
+                eprintln!(
+                    "\x1b[38;2;239;68;68m✗\x1b[0m {} — unhandled cell Broken [{kind}] {message} (attempts: {attempts})",
+                    file.display()
+                );
+                if !res.stdout.is_empty() {
+                    for line in res.stdout.lines() {
+                        eprintln!("    {line}");
+                    }
+                }
+                failed += 1;
+            }
+            Ok(_) => {
                 println!("\x1b[38;2;16;185;129m✓\x1b[0m {}", file.display());
-                if !out.stdout.is_empty() {
-                    for line in out.stdout.lines() {
+                if !res.stdout.is_empty() {
+                    for line in res.stdout.lines() {
                         println!("    {line}");
                     }
                 }
@@ -534,6 +552,16 @@ fn cmd_test(path: &Path, allow_all: bool) -> i32 {
                     err.kind(),
                     err.message()
                 );
+                if !res.stdout.is_empty() {
+                    for line in res.stdout.lines() {
+                        eprintln!("    {line}");
+                    }
+                }
+                if !res.stderr.is_empty() {
+                    for line in res.stderr.lines() {
+                        eprintln!("    {line}");
+                    }
+                }
                 failed += 1;
             }
         }
@@ -611,11 +639,16 @@ fn collect_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+const MAX_UPGRADE_METADATA_BYTES: usize = 1024 * 1024;
+
 fn cmd_upgrade() -> i32 {
+    use std::io::Read;
+
     let current = env!("CARGO_PKG_VERSION");
     println!("Current version: vard v{current}");
     let url = "https://api.github.com/repos/Sarthak702-droid/Vard/releases/latest";
     match ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .get(url)
@@ -623,11 +656,33 @@ fn cmd_upgrade() -> i32 {
         .call()
     {
         Ok(resp) => {
-            if let Ok(body) = resp.into_string() {
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+            let mut buf = Vec::new();
+            let read_ok = resp
+                .into_reader()
+                .take((MAX_UPGRADE_METADATA_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+                .is_ok();
+            if read_ok && buf.len() <= MAX_UPGRADE_METADATA_BYTES {
+                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&buf) {
                     if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
-                        println!("Latest release: {tag}");
-                        return 0;
+                        let safe_tag: String = tag
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                            .collect();
+                        if !safe_tag.is_empty() {
+                            println!("Latest release: {safe_tag}");
+                            let latest = safe_tag.strip_prefix('v').unwrap_or(&safe_tag);
+                            if latest == current {
+                                println!("You are already on the latest version.");
+                            } else if cfg!(windows) {
+                                println!("Upgrade with:");
+                                println!("  irm https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.ps1 | iex");
+                            } else {
+                                println!("Upgrade with:");
+                                println!("  curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.sh | sh");
+                            }
+                            return 0;
+                        }
                     }
                 }
             }

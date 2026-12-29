@@ -82,26 +82,46 @@ flowchart TD
 
 ### Install
 
-**macOS & Linux** (installs into `~/.vard/bin/vard` and falls back to building from source if run inside this repository without a prebuilt release):
+**From Source via Cargo** (works today before the first tagged release):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.sh | sh
-export PATH="$HOME/.vard/bin:$PATH"  # or reload your shell profile
+cargo install --git https://github.com/Sarthak702-droid/Vard.git --locked
 ```
 
-**Build from Source** (requires Rust stable toolchain):
+**Prebuilt Binary Installers (SHA-256 verified)** — published automatically by `.github/workflows/release.yml` on `v*` tags:
+
+```bash
+# macOS & Linux (static musl on Linux x86_64/arm64; native Apple Silicon & Intel on macOS)
+curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.sh | sh
+
+# Pin version / skip PATH edits / uninstall
+curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.sh | sh -s -- --version v0.1.0
+curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.sh | sh -s -- --no-modify-path
+curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.sh | sh -s -- --uninstall
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.ps1 | iex
+
+# Uninstall on Windows
+$env:VARD_UNINSTALL = "1"; irm https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.ps1 | iex
+```
+
+**Build from Local Clone** (requires Rust stable toolchain):
 
 ```bash
 git clone https://github.com/Sarthak702-droid/Vard.git
 cd Vard
-cargo build --release
-
-# Binary is located at ./target/release/vard (add it to PATH or invoke directly)
-export PATH="$PWD/target/release:$PATH"
+sh install.sh --from-source
 vard --version
 ```
 
-> **Packaging manifests:** Starter definitions are also provided under [`packaging/homebrew/vard.rb`](packaging/homebrew/vard.rb) and [`packaging/winget/vard.yaml`](packaging/winget/vard.yaml) (release SHA-256 placeholders are filled when cutting tagged releases).
+**Package Managers & Editor:**
+
+- **Homebrew / Winget / Scoop:** templates under [`packaging/`](packaging/) (`vard.rb`, `VardLang.Vard.yaml`, and `vard.json` are rendered with real SHA-256 checksums on every tagged release; see [`packaging/README.md`](packaging/README.md)).
+- **cargo-binstall:** configured via `[package.metadata.binstall]` in `Cargo.toml`.
+- **VS Code extension:** [`editor/vscode/`](editor/vscode/) (syntax highlighting, LSP diagnostics/hover/completions/quick fixes, formatting, snippets, and security audit commands; `.vsix` attached to each release).
 
 ### Your First Vard Project
 
