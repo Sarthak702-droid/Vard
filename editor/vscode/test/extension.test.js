@@ -56,7 +56,7 @@ const vscodeMock = {
     parse(s) { return { toString: () => s }; },
     file(p) { return { fsPath: p, toString: () => `file://${p}` }; },
   },
-  ShellExecution: class ShellExecution {
+  ProcessExecution: class ProcessExecution {
     constructor(cmd, args, opts) { this.cmd = cmd; this.args = args; this.opts = opts; }
   },
   Task: class Task {

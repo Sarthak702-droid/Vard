@@ -523,7 +523,7 @@ function activate(context) {
 
   function runVardTask(name, args, cwd) {
     const bin = getVardBinary();
-    const execution = new vscode.ShellExecution(bin, args, cwd ? { cwd } : undefined);
+    const execution = new vscode.ProcessExecution(bin, args, cwd ? { cwd } : undefined);
     const task = new vscode.Task(
       { type: "vard", command: args[0] || "run" },
       vscode.TaskScope.Workspace,
