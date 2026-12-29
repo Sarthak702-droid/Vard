@@ -611,11 +611,16 @@ fn collect_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+const MAX_UPGRADE_METADATA_BYTES: usize = 1024 * 1024;
+
 fn cmd_upgrade() -> i32 {
+    use std::io::Read;
+
     let current = env!("CARGO_PKG_VERSION");
     println!("Current version: vard v{current}");
     let url = "https://api.github.com/repos/Sarthak702-droid/Vard/releases/latest";
     match ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .get(url)
@@ -623,11 +628,23 @@ fn cmd_upgrade() -> i32 {
         .call()
     {
         Ok(resp) => {
-            if let Ok(body) = resp.into_string() {
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+            let mut buf = Vec::new();
+            let read_ok = resp
+                .into_reader()
+                .take((MAX_UPGRADE_METADATA_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+                .is_ok();
+            if read_ok && buf.len() <= MAX_UPGRADE_METADATA_BYTES {
+                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&buf) {
                     if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
-                        println!("Latest release: {tag}");
-                        return 0;
+                        let safe_tag: String = tag
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                            .collect();
+                        if !safe_tag.is_empty() {
+                            println!("Latest release: {safe_tag}");
+                            return 0;
+                        }
                     }
                 }
             }
