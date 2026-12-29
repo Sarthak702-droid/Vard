@@ -344,6 +344,7 @@ fn p0_16_attenuates_nested_cell_and_enforces_fn_caps_at_runtime() {
     };
 
     let sneaky_fn = VirFn {
+        return_type: None,
         name: "sneaky".to_string(),
         params: vec![],
         effect_boundary: std::collections::BTreeSet::new(),
