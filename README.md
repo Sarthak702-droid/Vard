@@ -31,7 +31,7 @@
 
 **Vard** is a statically typed, indentation-based programming language built in Rust that brings **compile-time capability security** and **isolated fault domains** directly into the language syntax — delivered as a single fast binary.
 
-Any gated side effect (`net`, `files.read`, `files.write`, `env`) must be declared explicitly in code (`needs` / `allow [...]`), and when a valid `vard.toml` defines a `[capabilities]` section, it must also be permitted there. *(Note: if `vard.toml` is missing, invalid, or omits `[capabilities]`, the manifest policy currently defaults to unrestricted — always include a valid `[capabilities]` section for strict deny-by-default enforcement, and audit any nested `vard.toml` files because each file uses its nearest valid manifest rather than inheriting/intersecting the root policy.)* Risky work and untrusted plugins run inside lightweight **Cells** with zero shared mutable state, panic containment, cooperative timeouts, fuel budgets, and automatic retries.
+Any gated side effect (`net`, `files.read`, `files.write`, `env`) must be declared explicitly in code (`needs` / `allow [...]`), and when a valid `vard.toml` defines a `[capabilities]` section, it must also be permitted there. *(Note: if `vard.toml` is missing, invalid, or omits `[capabilities]`, the manifest policy currently defaults to unrestricted — always include a valid `[capabilities]` section for strict deny-by-default enforcement, and audit any nested `vard.toml` files because discovery stops at the nearest `vard.toml` rather than inheriting/intersecting the root policy — if that nearest file is malformed, discovery stops immediately (without falling back to a root manifest) and uses unrestricted policy.)* Risky work and untrusted plugins run inside lightweight **Cells** with zero shared mutable state, panic containment, cooperative timeouts, fuel budgets, and automatic retries.
 
 ## Why Vard?
 
@@ -223,7 +223,7 @@ vard add stripe_sdk --version 3.4.1 --allow net:api.stripe.com
 | :--- | :--- |
 | `vard new <name>` | Scaffold a new project with `vard.toml` and `main.vd` |
 | `vard run <file>` | Parse, verify types & capabilities, lower to VIR, and execute |
-| `vard check <path>` | Static verification of types, capabilities, and valid manifests (`--json`, `--emit-tokens`, `--emit-ast`, `--emit-vir`; note: malformed `vard.toml` is skipped during discovery, so validate both TOML syntax and required manifest schema fields — such as `[package]` and `[capabilities]` — independently before relying on it) |
+| `vard check <path>` | Static verification of types, capabilities, and valid manifests (`--json`, `--emit-tokens`, `--emit-ast`, `--emit-vir`; note: discovery stops at the nearest `vard.toml` and discards a malformed manifest rather than falling back to a parent manifest, leaving policy unrestricted — so validate both TOML syntax and required manifest schema fields such as `[package]` and `[capabilities]` independently before relying on it) |
 | `vard fix <file>` | Apply machine-applicable remediation fixes such as missing `needs` clauses (`--dry-run`) |
 | `vard fmt <path>` | Format `.vd` source files to canonical 4-space style (`--check` exits non-zero if unformatted) |
 | `vard test [path]` | Execute `.vd` test files via `run_captured` (defaults to `./tests`; note that a `cell` returning `Broken` counts as passed unless the file produces a runtime error, and an uncaught `sys.panic` outside a `cell` aborts the remaining test run rather than failing just one file) |
