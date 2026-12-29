@@ -1,27 +1,54 @@
 {
   "name": "vard-lang",
   "displayName": "Vard Language",
-  "description": "Syntax highlighting, inline capability diagnostics, and LSP integration for Vard (.vd).",
+  "description": "Syntax highlighting, LSP diagnostics, hover, completions, quick fixes, formatting, snippets, and security audits for Vard (.vd).",
   "version": "0.1.0",
   "publisher": "vard-lang",
-  "license": "MIT",
-  "engines": { "vscode": "^1.85.0" },
-  "categories": ["Programming Languages"],
-  "capabilities": {
-    "untrustedWorkspaces": {
-      "supported": "limited",
-      "description": "Custom `vard.serverPath` is restricted in untrusted workspaces to prevent untrusted binary execution.",
-      "restrictedConfigurations": ["vard.serverPath"]
-    }
+  "license": "MIT OR Apache-2.0",
+  "icon": "images/icon.png",
+  "engines": {
+    "vscode": "^1.85.0"
   },
-  "activationEvents": ["onLanguage:vard"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Sarthak702-droid/Vard.git",
+    "directory": "editor/vscode"
+  },
+  "homepage": "https://github.com/Sarthak702-droid/Vard",
+  "bugs": {
+    "url": "https://github.com/Sarthak702-droid/Vard/issues"
+  },
+  "keywords": [
+    "vard",
+    "vd",
+    "language",
+    "lsp",
+    "capabilities",
+    "security",
+    "zero-trust"
+  ],
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters",
+    "Snippets"
+  ],
+  "activationEvents": [
+    "onLanguage:vard",
+    "workspaceContains:vard.toml"
+  ],
   "main": "./extension.js",
   "contributes": {
     "languages": [
       {
         "id": "vard",
-        "aliases": ["Vard", "vard"],
-        "extensions": [".vd"],
+        "aliases": [
+          "Vard",
+          "vard"
+        ],
+        "extensions": [
+          ".vd"
+        ],
         "configuration": "./language-configuration.json"
       }
     ],
@@ -29,17 +56,165 @@
       {
         "language": "vard",
         "scopeName": "source.vard",
-        "path": "../vard.tmLanguage.json"
+        "path": "./syntaxes/vard.tmLanguage.json"
       }
     ],
+    "snippets": [
+      {
+        "language": "vard",
+        "path": "./snippets/vard.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "vard.run",
+        "title": "Run Current File",
+        "category": "Vard",
+        "icon": "$(play)"
+      },
+      {
+        "command": "vard.check",
+        "title": "Check Current File",
+        "category": "Vard",
+        "icon": "$(check)"
+      },
+      {
+        "command": "vard.audit",
+        "title": "Audit Security Nutrition Label",
+        "category": "Vard",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "vard.fix",
+        "title": "Apply Quick Fixes",
+        "category": "Vard",
+        "icon": "$(wand)"
+      },
+      {
+        "command": "vard.format",
+        "title": "Format Current File",
+        "category": "Vard",
+        "icon": "$(symbol-ruler)"
+      },
+      {
+        "command": "vard.test",
+        "title": "Run Tests",
+        "category": "Vard",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "vard.newProject",
+        "title": "New Project",
+        "category": "Vard",
+        "icon": "$(new-folder)"
+      },
+      {
+        "command": "vard.restartServer",
+        "title": "Restart Language Server",
+        "category": "Vard",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "vard.showOutput",
+        "title": "Show Output",
+        "category": "Vard",
+        "icon": "$(output)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "vard.run",
+          "when": "editorLangId == vard",
+          "group": "navigation@1"
+        },
+        {
+          "command": "vard.audit",
+          "when": "editorLangId == vard",
+          "group": "navigation@2"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "vard.run",
+          "when": "editorLangId == vard",
+          "group": "vard@1"
+        },
+        {
+          "command": "vard.check",
+          "when": "editorLangId == vard",
+          "group": "vard@2"
+        },
+        {
+          "command": "vard.audit",
+          "when": "editorLangId == vard",
+          "group": "vard@3"
+        },
+        {
+          "command": "vard.fix",
+          "when": "editorLangId == vard",
+          "group": "vard@4"
+        },
+        {
+          "command": "vard.format",
+          "when": "editorLangId == vard",
+          "group": "vard@5"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "vard.run",
+          "when": "editorLangId == vard"
+        },
+        {
+          "command": "vard.check",
+          "when": "editorLangId == vard"
+        },
+        {
+          "command": "vard.audit",
+          "when": "editorLangId == vard"
+        },
+        {
+          "command": "vard.fix",
+          "when": "editorLangId == vard"
+        },
+        {
+          "command": "vard.format",
+          "when": "editorLangId == vard"
+        }
+      ]
+    },
     "configuration": {
       "title": "Vard",
       "properties": {
         "vard.serverPath": {
           "type": "string",
           "default": "vard",
-          "scope": "machine-overridable",
-          "description": "Path to the Vard CLI binary used to launch `vard lsp` (restricted in untrusted workspaces)."
+          "description": "Path to the Vard CLI binary used for LSP, formatting, checking, running, and auditing. Falls back to ~/.vard/bin/vard and ~/.cargo/bin/vard when left as 'vard'."
+        },
+        "vard.enableLsp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the Vard Language Server Protocol client for diagnostics, hover, completions, and quick fixes."
+        },
+        "vard.allowAll": {
+          "type": "boolean",
+          "default": false,
+          "description": "Unsafe opt-in: pass --allow-all when running, checking, or fixing standalone .vd files without a vard.toml manifest."
+        },
+        "vard.auditLogPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path passed to `vard run --audit-log <path>` to record runtime capability decisions as JSONL."
+        },
+        "vard.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages"
+          ],
+          "default": "off",
+          "description": "Trace JSON-RPC communication between VS Code and `vard lsp` in the Vard output channel."
         }
       }
     }

@@ -1,274 +1,622 @@
+"use strict";
+
 const cp = require("child_process");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 const vscode = require("vscode");
 
-const REQUEST_TIMEOUT_MS = 5000;
-const MAX_RESTARTS = 5;
+const RPC_TIMEOUT_MS = 5000;
 const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+const MAX_RESTARTS = 5;
+const INSTALL_CMD_UNIX = "curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.sh | sh";
+const INSTALL_CMD_WIN = "irm https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.ps1 | iex";
 
-let lspProc = null;
-let diagCollection = null;
-let nextId = 1;
-const pending = new Map();
-let readBuf = Buffer.alloc(0);
-let isDeactivating = false;
-let restartCount = 0;
-let restartTimer = null;
-const openDocs = new Set();
-
-function resolveServerBin() {
-  if (!vscode.workspace.isTrusted) {
-    return "vard";
+/**
+ * Incremental byte-accurate JSON-RPC Content-Length frame decoder.
+ */
+class LspFramer {
+  constructor() {
+    this.buffer = Buffer.alloc(0);
   }
-  return vscode.workspace.getConfiguration("vard").get("serverPath") || "vard";
+
+  push(chunk) {
+    this.buffer = Buffer.concat([this.buffer, chunk]);
+    const messages = [];
+    while (true) {
+      const sep = this.buffer.indexOf("\r\n\r\n");
+      if (sep === -1) break;
+      const header = this.buffer.slice(0, sep).toString("ascii");
+      const match = header.match(/Content-Length:\s*(\d+)/i);
+      if (!match) {
+        // Drop malformed header block to avoid stalling forever.
+        this.buffer = this.buffer.slice(sep + 4);
+        continue;
+      }
+      const len = parseInt(match[1], 10);
+      if (!Number.isFinite(len) || len < 0 || len > MAX_MESSAGE_BYTES) {
+        this.buffer = this.buffer.slice(sep + 4);
+        continue;
+      }
+      if (this.buffer.length < sep + 4 + len) break;
+      const body = this.buffer.slice(sep + 4, sep + 4 + len).toString("utf8");
+      this.buffer = this.buffer.slice(sep + 4 + len);
+      try {
+        messages.push(JSON.parse(body));
+      } catch (_) {
+        // Ignore unparseable payload.
+      }
+    }
+    return messages;
+  }
+
+  reset() {
+    this.buffer = Buffer.alloc(0);
+  }
 }
 
-function rejectAllPending(reason) {
-  for (const [, entry] of pending) {
-    clearTimeout(entry.timer);
-    entry.reject(new Error(reason));
-  }
-  pending.clear();
-}
-
-function sendRpc(payload) {
-  if (!lspProc || !lspProc.stdin || !lspProc.stdin.writable) return false;
-  const body = Buffer.from(JSON.stringify(payload), "utf8");
-  const header = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, "ascii");
+function isExistingFile(filePath) {
   try {
-    lspProc.stdin.write(Buffer.concat([header, body]));
-    return true;
+    return fs.statSync(filePath).isFile();
   } catch (_) {
     return false;
   }
 }
 
-function requestRpc(method, params) {
-  if (!lspProc) {
-    return Promise.reject(new Error("Vard LSP server is not running."));
+function resolveVardBinary(configuredPath, env = process.env, homeDir = os.homedir(), platform = process.platform) {
+  const trimmed = (configuredPath || "").trim();
+  if (trimmed && trimmed !== "vard" && trimmed !== "vard.exe") {
+    return trimmed;
   }
-  const id = nextId++;
+
+  const exeName = platform === "win32" ? "vard.exe" : "vard";
+  const pathEnv = env.PATH || env.Path || "";
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    const candidate = path.join(dir, exeName);
+    if (isExistingFile(candidate)) {
+      return candidate;
+    }
+  }
+
+  const fallbacks = [
+    path.join(homeDir, ".vard", "bin", exeName),
+    path.join(homeDir, ".cargo", "bin", exeName),
+  ];
+  for (const candidate of fallbacks) {
+    if (isExistingFile(candidate)) {
+      return candidate;
+    }
+  }
+
+  return exeName;
+}
+
+function mapCompletionKind(kindNum) {
+  const K = vscode.CompletionItemKind;
+  switch (kindNum) {
+    case 2: return K.Method;
+    case 3: return K.Function;
+    case 6: return K.Variable;
+    case 9: return K.Module;
+    case 14: return K.Keyword;
+    case 15: return K.Snippet;
+    case 20: return K.EnumMember;
+    case 22: return K.Struct;
+    default: return K.Text;
+  }
+}
+
+function toVscodeRange(range) {
+  const sl = Math.max(0, range?.start?.line ?? 0);
+  const sc = Math.max(0, range?.start?.character ?? 0);
+  const el = Math.max(0, range?.end?.line ?? sl);
+  const ec = Math.max(0, range?.end?.character ?? sc);
+  return new vscode.Range(sl, sc, el, ec);
+}
+
+function getConfig() {
+  return vscode.workspace.getConfiguration("vard");
+}
+
+function getVardBinary() {
+  return resolveVardBinary(getConfig().get("serverPath"));
+}
+
+function getAllowAllArgs() {
+  return getConfig().get("allowAll") ? ["--allow-all"] : [];
+}
+
+function formatDocWithCli(bin, sourceText) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error(`LSP request '${method}' timed out.`));
-    }, REQUEST_TIMEOUT_MS);
-    pending.set(id, { resolve, reject, timer });
-    if (!sendRpc({ jsonrpc: "2.0", id, method, params })) {
-      clearTimeout(timer);
-      pending.delete(id);
-      reject(new Error(`Failed to send LSP request '${method}'.`));
-    }
-  });
-}
-
-function handleMessage(msg) {
-  if (msg.id && pending.has(msg.id)) {
-    const entry = pending.get(msg.id);
-    pending.delete(msg.id);
-    clearTimeout(entry.timer);
-    entry.resolve(msg.result);
-    return;
-  }
-  if (msg.method === "textDocument/publishDiagnostics" && diagCollection) {
-    const uri = vscode.Uri.parse(msg.params.uri);
-    const diagnostics = (msg.params.diagnostics || []).map((d) => {
-      const range = new vscode.Range(
-        d.range.start.line,
-        d.range.start.character,
-        d.range.end.line,
-        d.range.end.character
-      );
-      const sev =
-        d.severity === 2
-          ? vscode.DiagnosticSeverity.Warning
-          : vscode.DiagnosticSeverity.Error;
-      const diag = new vscode.Diagnostic(range, d.message, sev);
-      diag.code = d.code;
-      diag.source = "vard";
-      return diag;
-    });
-    diagCollection.set(uri, diagnostics);
-  }
-}
-
-function scheduleRestart() {
-  if (isDeactivating || restartTimer || restartCount >= MAX_RESTARTS) return;
-  restartCount += 1;
-  const delayMs = Math.min(1000 * restartCount, 5000);
-  restartTimer = setTimeout(() => {
-    restartTimer = null;
-    if (!isDeactivating) {
-      startLsp();
-      reopenOpenDocuments();
-    }
-  }, delayMs);
-}
-
-function sendDidOpen(doc) {
-  if (doc.languageId !== "vard") return;
-  openDocs.add(doc.uri.toString());
-  sendRpc({
-    jsonrpc: "2.0",
-    method: "textDocument/didOpen",
-    params: {
-      textDocument: {
-        uri: doc.uri.toString(),
-        languageId: "vard",
-        version: doc.version,
-        text: doc.getText(),
-      },
-    },
-  });
-}
-
-function reopenOpenDocuments() {
-  for (const doc of vscode.workspace.textDocuments) {
-    if (doc.languageId === "vard" && openDocs.has(doc.uri.toString())) {
-      sendDidOpen(doc);
-    }
-  }
-}
-
-function startLsp() {
-  readBuf = Buffer.alloc(0);
-  const bin = resolveServerBin();
-  let proc;
-  try {
-    proc = cp.spawn(bin, ["lsp"], { stdio: ["pipe", "pipe", "pipe"] });
-  } catch (err) {
-    rejectAllPending(`Failed to launch Vard LSP: ${err.message}`);
-    scheduleRestart();
-    return;
-  }
-  lspProc = proc;
-
-  proc.on("error", (err) => {
-    if (lspProc === proc) {
-      lspProc = null;
-    }
-    rejectAllPending(`Vard LSP error: ${err.message}`);
-    scheduleRestart();
-  });
-
-  proc.on("exit", (code, signal) => {
-    if (lspProc === proc) {
-      lspProc = null;
-    }
-    rejectAllPending(`Vard LSP exited (code=${code}, signal=${signal}).`);
-    scheduleRestart();
-  });
-
-  proc.stdout.on("data", (chunk) => {
-    readBuf = Buffer.concat([readBuf, chunk]);
-    while (true) {
-      const sep = readBuf.indexOf("\r\n\r\n");
-      if (sep === -1) break;
-      const header = readBuf.slice(0, sep).toString("ascii");
-      const m = header.match(/Content-Length:\s*(\d+)/i);
-      if (!m) {
-        // Discard malformed header block so framing never stalls.
-        readBuf = readBuf.slice(sep + 4);
-        continue;
+    let tmpDir = null;
+    try {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vard-fmt-"));
+      const tmpFile = path.join(tmpDir, "format.vd");
+      fs.writeFileSync(tmpFile, sourceText, "utf8");
+      cp.execFile(bin, ["fmt", tmpFile], { timeout: 10000 }, (err, _stdout, stderr) => {
+        try {
+          if (err) {
+            reject(new Error((stderr || err.message || "").trim() || "vard fmt failed"));
+            return;
+          }
+          const formatted = fs.readFileSync(tmpFile, "utf8");
+          resolve(formatted);
+        } finally {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      });
+    } catch (err) {
+      if (tmpDir) {
+        try {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch (_) {}
       }
-      const len = parseInt(m[1], 10);
-      if (!Number.isFinite(len) || len < 0 || len > MAX_MESSAGE_BYTES) {
-        readBuf = readBuf.slice(sep + 4);
-        continue;
-      }
-      if (readBuf.length < sep + 4 + len) break;
-      const body = readBuf.slice(sep + 4, sep + 4 + len).toString("utf8");
-      readBuf = readBuf.slice(sep + 4 + len);
-      try {
-        handleMessage(JSON.parse(body));
-      } catch (_) {}
+      reject(err);
     }
   });
-
-  sendRpc({ jsonrpc: "2.0", id: nextId++, method: "initialize", params: {} });
 }
 
 function activate(context) {
-  isDeactivating = false;
-  restartCount = 0;
-  diagCollection = vscode.languages.createDiagnosticCollection("vard");
-  context.subscriptions.push(diagCollection);
-  startLsp();
+  const output = vscode.window.createOutputChannel("Vard");
+  const diagCollection = vscode.languages.createDiagnosticCollection("vard");
+  const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  statusBar.command = "vard.showQuickMenu";
+  statusBar.text = "$(shield) Vard";
+  statusBar.tooltip = "Vard Language Server";
+  statusBar.show();
 
-  context.subscriptions.push(
-    vscode.workspace.onDidOpenTextDocument(sendDidOpen),
-    vscode.workspace.onDidCloseTextDocument((doc) => {
-      if (doc.languageId !== "vard") return;
-      const uri = doc.uri.toString();
-      openDocs.delete(uri);
-      if (diagCollection) diagCollection.delete(doc.uri);
-      sendRpc({
-        jsonrpc: "2.0",
-        method: "textDocument/didClose",
-        params: { textDocument: { uri } },
-      });
-    }),
-    vscode.workspace.onDidChangeTextDocument((e) => {
-      if (e.document.languageId !== "vard") return;
-      const changes = e.contentChanges.map((c) =>
-        c.range
-          ? {
-              range: {
-                start: { line: c.range.start.line, character: c.range.start.character },
-                end: { line: c.range.end.line, character: c.range.end.character },
-              },
-              text: c.text,
-            }
-          : { text: c.text }
-      );
-      sendRpc({
-        jsonrpc: "2.0",
-        method: "textDocument/didChange",
-        params: {
-          textDocument: { uri: e.document.uri.toString(), version: e.document.version },
-          contentChanges: changes.length > 0 ? changes : [{ text: e.document.getText() }],
+  context.subscriptions.push(output, diagCollection, statusBar);
+
+  let lspProc = null;
+  let lspReady = false;
+  let shuttingDown = false;
+  let missingPromptShown = false;
+  let restartCount = 0;
+  let restartTimer = null;
+  let nextId = 1;
+  const pending = new Map();
+
+  function traceEnabled() {
+    return getConfig().get("trace.server") === "messages";
+  }
+
+  function log(msg) {
+    output.appendLine(`[vard] ${msg}`);
+  }
+
+  function setStatus(text, tooltip) {
+    statusBar.text = text;
+    if (tooltip) statusBar.tooltip = tooltip;
+  }
+
+  function clearPending() {
+    for (const [, entry] of pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.resolve(null);
+    }
+    pending.clear();
+  }
+
+  function sendRpc(payload) {
+    if (!lspProc || !lspProc.stdin || !lspProc.stdin.writable) return false;
+    if (traceEnabled()) {
+      log(`-> ${JSON.stringify(payload)}`);
+    }
+    const body = Buffer.from(JSON.stringify(payload), "utf8");
+    const header = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, "ascii");
+    try {
+      lspProc.stdin.write(Buffer.concat([header, body]));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function requestRpc(method, params, timeoutMs = RPC_TIMEOUT_MS) {
+    if (!lspProc || !lspReady) {
+      return Promise.resolve(null);
+    }
+    const id = nextId++;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (pending.has(id)) {
+          pending.delete(id);
+          resolve(null);
+        }
+      }, timeoutMs);
+      pending.set(id, { resolve, timer });
+      if (!sendRpc({ jsonrpc: "2.0", id, method, params })) {
+        clearTimeout(timer);
+        pending.delete(id);
+        resolve(null);
+      }
+    });
+  }
+
+  function notifyDidOpen(doc) {
+    if (!lspReady || !doc || doc.languageId !== "vard") return;
+    sendRpc({
+      jsonrpc: "2.0",
+      method: "textDocument/didOpen",
+      params: {
+        textDocument: {
+          uri: doc.uri.toString(),
+          languageId: "vard",
+          version: doc.version,
+          text: doc.getText(),
         },
+      },
+    });
+  }
+
+  function notifyDidChange(doc, contentChanges) {
+    if (!lspReady || !doc || doc.languageId !== "vard") return;
+    const changes = Array.isArray(contentChanges) && contentChanges.length > 0
+      ? contentChanges.map((c) =>
+          c.range
+            ? {
+                range: {
+                  start: { line: c.range.start.line, character: c.range.start.character },
+                  end: { line: c.range.end.line, character: c.range.end.character },
+                },
+                text: c.text,
+              }
+            : { text: c.text }
+        )
+      : [{ text: doc.getText() }];
+    sendRpc({
+      jsonrpc: "2.0",
+      method: "textDocument/didChange",
+      params: {
+        textDocument: {
+          uri: doc.uri.toString(),
+          version: doc.version,
+        },
+        contentChanges: changes,
+      },
+    });
+  }
+
+  function notifyDidSave(doc) {
+    if (!lspReady || !doc || doc.languageId !== "vard") return;
+    sendRpc({
+      jsonrpc: "2.0",
+      method: "textDocument/didSave",
+      params: {
+        textDocument: { uri: doc.uri.toString() },
+      },
+    });
+  }
+
+  function notifyDidClose(doc) {
+    if (!doc || doc.languageId !== "vard") return;
+    diagCollection.delete(doc.uri);
+    if (!lspReady) return;
+    sendRpc({
+      jsonrpc: "2.0",
+      method: "textDocument/didClose",
+      params: {
+        textDocument: { uri: doc.uri.toString() },
+      },
+    });
+  }
+
+  function handleMessage(msg) {
+    if (traceEnabled()) {
+      log(`<- ${JSON.stringify(msg)}`);
+    }
+    if (msg.id !== undefined && pending.has(msg.id)) {
+      const entry = pending.get(msg.id);
+      pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      entry.resolve(msg.result ?? null);
+      return;
+    }
+    if (msg.method === "textDocument/publishDiagnostics") {
+      const uri = vscode.Uri.parse(msg.params.uri);
+      const diagnostics = (msg.params.diagnostics || []).map((d) => {
+        const severity =
+          d.severity === 2
+            ? vscode.DiagnosticSeverity.Warning
+            : vscode.DiagnosticSeverity.Error;
+        const diag = new vscode.Diagnostic(toVscodeRange(d.range), d.message, severity);
+        if (d.code !== undefined) diag.code = d.code;
+        diag.source = d.source || "vard";
+        return diag;
       });
+      diagCollection.set(uri, diagnostics);
+    }
+  }
+
+  function showMissingBinaryPrompt(bin) {
+    if (missingPromptShown) return;
+    missingPromptShown = true;
+    const installCmd = process.platform === "win32" ? INSTALL_CMD_WIN : INSTALL_CMD_UNIX;
+    vscode.window
+      .showWarningMessage(
+        `Vard CLI ('${bin}') was not found. Install Vard or configure 'vard.serverPath' to enable diagnostics, hover, completions, and formatting.`,
+        "Copy Install Command",
+        "Open Settings",
+        "Retry"
+      )
+      .then((choice) => {
+        if (choice === "Copy Install Command") {
+          vscode.env.clipboard.writeText(installCmd);
+          vscode.window.showInformationMessage("Copied Vard install command to clipboard.");
+        } else if (choice === "Open Settings") {
+          vscode.commands.executeCommand("workbench.action.openSettings", "vard.serverPath");
+        } else if (choice === "Retry") {
+          missingPromptShown = false;
+          startLsp();
+        }
+      });
+  }
+
+  function scheduleRestart() {
+    if (shuttingDown || restartTimer || restartCount >= MAX_RESTARTS) return;
+    restartCount += 1;
+    const delayMs = Math.min(1000 * restartCount, 5000);
+    log(`Scheduling LSP restart #${restartCount} in ${delayMs}ms`);
+    restartTimer = setTimeout(() => {
+      restartTimer = null;
+      if (!shuttingDown) startLsp();
+    }, delayMs);
+  }
+
+  function stopLsp() {
+    if (restartTimer) {
+      clearTimeout(restartTimer);
+      restartTimer = null;
+    }
+    lspReady = false;
+    clearPending();
+    if (lspProc) {
+      const proc = lspProc;
+      lspProc = null;
+      try {
+        sendRawShutdown(proc);
+      } catch (_) {}
+      try {
+        proc.kill();
+      } catch (_) {}
+    }
+  }
+
+  function sendRawShutdown(proc) {
+    if (!proc.stdin || !proc.stdin.writable) return;
+    const shutdown = Buffer.from(
+      JSON.stringify({ jsonrpc: "2.0", id: nextId++, method: "shutdown", params: null }),
+      "utf8"
+    );
+    const exit = Buffer.from(
+      JSON.stringify({ jsonrpc: "2.0", method: "exit", params: null }),
+      "utf8"
+    );
+    proc.stdin.write(`Content-Length: ${shutdown.length}\r\n\r\n`);
+    proc.stdin.write(shutdown);
+    proc.stdin.write(`Content-Length: ${exit.length}\r\n\r\n`);
+    proc.stdin.write(exit);
+  }
+
+  function startLsp() {
+    stopLsp();
+    if (!getConfig().get("enableLsp")) {
+      setStatus("$(circle-slash) Vard LSP off", "Vard LSP is disabled in settings");
+      diagCollection.clear();
+      return;
+    }
+
+    const bin = getVardBinary();
+    log(`Starting LSP: ${bin} lsp`);
+    setStatus("$(sync~spin) Vard", `Starting ${bin} lsp...`);
+
+    let proc;
+    try {
+      proc = cp.spawn(bin, ["lsp"], { stdio: ["pipe", "pipe", "pipe"] });
+    } catch (err) {
+      log(`Failed to spawn '${bin}': ${err.message}`);
+      setStatus("$(warning) Vard: missing", `Could not start '${bin}'`);
+      showMissingBinaryPrompt(bin);
+      return;
+    }
+
+    lspProc = proc;
+    const procFramer = new LspFramer();
+
+    proc.on("error", (err) => {
+      if (lspProc === proc) {
+        lspProc = null;
+        lspReady = false;
+        clearPending();
+      }
+      log(`LSP spawn error (${bin}): ${err.message}`);
+      setStatus("$(warning) Vard: offline", `Failed to run '${bin} lsp'`);
+      if (err.code === "ENOENT") {
+        showMissingBinaryPrompt(bin);
+      }
+    });
+
+    proc.stderr.on("data", (chunk) => {
+      output.append(chunk.toString("utf8"));
+    });
+
+    proc.stdout.on("data", (chunk) => {
+      if (lspProc !== proc) return;
+      for (const msg of procFramer.push(chunk)) {
+        if (lspProc !== proc) return;
+        handleMessage(msg);
+      }
+    });
+
+    proc.on("exit", (code, signal) => {
+      if (lspProc === proc) {
+        lspProc = null;
+        lspReady = false;
+        clearPending();
+        if (!shuttingDown) {
+          log(`LSP exited (code=${code}, signal=${signal})`);
+          setStatus("$(warning) Vard: stopped", "Click to restart Vard Language Server");
+          scheduleRestart();
+        }
+      }
+    });
+
+    const initId = nextId++;
+    const rootFolder = vscode.workspace.workspaceFolders?.[0];
+    const timer = setTimeout(() => {
+      if (pending.has(initId)) {
+        pending.delete(initId);
+        log("LSP initialize timed out");
+        setStatus("$(warning) Vard: timeout", "LSP initialize timed out");
+      }
+    }, RPC_TIMEOUT_MS);
+
+    pending.set(initId, {
+      timer,
+      resolve: (result) => {
+        if (lspProc !== proc) return;
+        lspReady = true;
+        restartCount = 0;
+        sendRpc({ jsonrpc: "2.0", method: "initialized", params: {} });
+        const version = result?.serverInfo?.version ? ` v${result.serverInfo.version}` : "";
+        setStatus("$(shield) Vard", `Vard Language Server${version} active (${bin})`);
+        log(`LSP ready (${result?.serverInfo?.name || "vard-lsp"}${version})`);
+        vscode.workspace.textDocuments.forEach(notifyDidOpen);
+      },
+    });
+
+    sendRpc({
+      jsonrpc: "2.0",
+      id: initId,
+      method: "initialize",
+      params: {
+        processId: process.pid,
+        rootUri: rootFolder ? rootFolder.uri.toString() : null,
+        capabilities: {
+          textDocument: {
+            hover: { contentFormat: ["markdown", "plaintext"] },
+            completion: { completionItem: { snippetSupport: false } },
+            codeAction: { dynamicRegistration: false },
+          },
+        },
+      },
+    });
+  }
+
+  async function requireActiveVardDoc() {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.document.languageId !== "vard") {
+      vscode.window.showInformationMessage("Open a Vard (.vd) file first.");
+      return null;
+    }
+    if (editor.document.isUntitled) {
+      vscode.window.showWarningMessage("Save this .vd file to disk before running Vard CLI commands.");
+      return null;
+    }
+    if (editor.document.isDirty) {
+      const saved = await editor.document.save();
+      if (!saved) return null;
+    }
+    return editor.document;
+  }
+
+  function runVardTask(name, args, cwd) {
+    const bin = getVardBinary();
+    const execution = new vscode.ShellExecution(bin, args, cwd ? { cwd } : undefined);
+    const task = new vscode.Task(
+      { type: "vard", command: args[0] || "run" },
+      vscode.TaskScope.Workspace,
+      name,
+      "vard",
+      execution
+    );
+    task.presentationOptions = { reveal: vscode.TaskRevealKind.Always, panel: vscode.TaskPanelKind.Shared, clear: true };
+    return vscode.tasks.executeTask(task);
+  }
+
+  function runCliToOutput(title, args, cwd) {
+    const bin = getVardBinary();
+    output.clear();
+    output.appendLine(`$ ${bin} ${args.join(" ")}`);
+    output.appendLine("");
+    output.show(true);
+
+    return new Promise((resolve) => {
+      cp.execFile(bin, args, { cwd, timeout: 30000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+        if (stdout) output.append(stdout);
+        if (stderr) output.append(stderr);
+        if (err && err.code === "ENOENT") {
+          showMissingBinaryPrompt(bin);
+          resolve(false);
+          return;
+        }
+        if (err) {
+          output.appendLine(`\n[exit ${err.code ?? 1}] ${title} reported issues.`);
+          resolve(false);
+          return;
+        }
+        resolve(true);
+      });
+    });
+  }
+
+  // Register document & LSP providers
+  context.subscriptions.push(
+    vscode.workspace.onDidOpenTextDocument(notifyDidOpen),
+    vscode.workspace.onDidChangeTextDocument((e) => notifyDidChange(e.document, e.contentChanges)),
+    vscode.workspace.onDidSaveTextDocument(notifyDidSave),
+    vscode.workspace.onDidCloseTextDocument(notifyDidClose),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration("vard.serverPath") || e.affectsConfiguration("vard.enableLsp")) {
+        missingPromptShown = false;
+        startLsp();
+      }
     }),
+
     vscode.languages.registerHoverProvider("vard", {
       async provideHover(doc, pos) {
-        try {
-          const res = await requestRpc("textDocument/hover", {
-            textDocument: { uri: doc.uri.toString() },
-            position: { line: pos.line, character: pos.character },
-          });
-          if (!res || !res.contents) return null;
-          return new vscode.Hover(new vscode.MarkdownString(res.contents.value));
-        } catch (_) {
-          return null;
-        }
+        const res = await requestRpc("textDocument/hover", {
+          textDocument: { uri: doc.uri.toString() },
+          position: { line: pos.line, character: pos.character },
+        });
+        if (!res || !res.contents) return null;
+        const value = typeof res.contents === "string" ? res.contents : res.contents.value;
+        return value ? new vscode.Hover(new vscode.MarkdownString(value)) : null;
       },
     }),
+
     vscode.languages.registerCompletionItemProvider(
       "vard",
       {
         async provideCompletionItems(doc, pos) {
-          try {
-            const res = await requestRpc("textDocument/completion", {
-              textDocument: { uri: doc.uri.toString() },
-              position: { line: pos.line, character: pos.character },
-            });
-            const items = (res && res.items) || [];
-            return items.map((item) => {
-              const ci = new vscode.CompletionItem(item.label, item.kind || vscode.CompletionItemKind.Keyword);
-              if (item.detail) ci.detail = item.detail;
-              return ci;
-            });
-          } catch (_) {
-            return [];
-          }
+          const res = await requestRpc("textDocument/completion", {
+            textDocument: { uri: doc.uri.toString() },
+            position: { line: pos.line, character: pos.character },
+          });
+          const list = Array.isArray(res) ? res : res?.items || [];
+          return list.map((item) => {
+            const ci = new vscode.CompletionItem(item.label, mapCompletionKind(item.kind));
+            if (item.detail) ci.detail = item.detail;
+            if (item.documentation) {
+              ci.documentation =
+                typeof item.documentation === "string"
+                  ? item.documentation
+                  : new vscode.MarkdownString(item.documentation.value || "");
+            }
+            if (item.insertText) ci.insertText = item.insertText;
+            return ci;
+          });
         },
       },
       ".",
       "["
     ),
-    vscode.languages.registerCodeActionsProvider("vard", {
-      async provideCodeActions(doc, range) {
-        try {
+
+    vscode.languages.registerCodeActionsProvider(
+      "vard",
+      {
+        async provideCodeActions(doc, range) {
           const res = await requestRpc("textDocument/codeAction", {
             textDocument: { uri: doc.uri.toString() },
             range: {
@@ -280,41 +628,209 @@ function activate(context) {
             const action = new vscode.CodeAction(a.title, vscode.CodeActionKind.QuickFix);
             const edit = new vscode.WorkspaceEdit();
             for (const [u, edits] of Object.entries(a.edit?.changes || {})) {
-              const uri = vscode.Uri.parse(u);
+              const targetUri = vscode.Uri.parse(u);
               for (const e of edits) {
-                edit.replace(
-                  uri,
-                  new vscode.Range(e.range.start.line, e.range.start.character, e.range.end.line, e.range.end.character),
-                  e.newText
-                );
+                edit.replace(targetUri, toVscodeRange(e.range), e.newText);
               }
             }
             action.edit = edit;
             return action;
           });
-        } catch (_) {
+        },
+      },
+      { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }
+    ),
+
+    vscode.languages.registerDocumentFormattingEditProvider("vard", {
+      async provideDocumentFormattingEdits(doc) {
+        const bin = getVardBinary();
+        const original = doc.getText();
+        try {
+          const formatted = await formatDocWithCli(bin, original);
+          if (formatted === original) return [];
+          const fullRange = new vscode.Range(
+            doc.positionAt(0),
+            doc.positionAt(original.length)
+          );
+          return [vscode.TextEdit.replace(fullRange, formatted)];
+        } catch (err) {
+          log(`Format error: ${err.message}`);
+          if (err.code === "ENOENT") {
+            showMissingBinaryPrompt(bin);
+          } else {
+            vscode.window.showErrorMessage(`Vard format failed: ${err.message}`);
+          }
           return [];
         }
       },
+    }),
+
+    // Commands
+    vscode.commands.registerCommand("vard.run", async () => {
+      const doc = await requireActiveVardDoc();
+      if (!doc) return;
+      const args = ["run", ...getAllowAllArgs()];
+      const auditLogPath = (getConfig().get("auditLogPath") || "").trim();
+      if (auditLogPath) {
+        const bin = getVardBinary();
+        const supportsAuditLog = await new Promise((resolve) => {
+          cp.execFile(bin, ["run", "--help"], { timeout: 5000 }, (_err, stdout, stderr) => {
+            resolve(/--audit-log\b/.test(`${stdout || ""}\n${stderr || ""}`));
+          });
+        });
+        if (supportsAuditLog) {
+          args.push("--audit-log", auditLogPath);
+        } else {
+          log(`Warning: current vard binary (${bin}) does not support --audit-log; running without it.`);
+        }
+      }
+      args.push(doc.uri.fsPath);
+      await runVardTask(`Run ${path.basename(doc.uri.fsPath)}`, args, path.dirname(doc.uri.fsPath));
+    }),
+
+    vscode.commands.registerCommand("vard.check", async () => {
+      const doc = await requireActiveVardDoc();
+      if (!doc) return;
+      const ok = await runCliToOutput(
+        "vard check",
+        ["check", ...getAllowAllArgs(), doc.uri.fsPath],
+        path.dirname(doc.uri.fsPath)
+      );
+      if (ok) {
+        vscode.window.showInformationMessage(`Vard check passed: ${path.basename(doc.uri.fsPath)}`);
+      }
+    }),
+
+    vscode.commands.registerCommand("vard.audit", async () => {
+      const doc = await requireActiveVardDoc();
+      if (!doc) return;
+      const ok = await runCliToOutput("vard audit", ["audit", doc.uri.fsPath], path.dirname(doc.uri.fsPath));
+      if (!ok) {
+        const bin = getVardBinary();
+        cp.execFile(bin, ["audit", "--help"], { timeout: 5000 }, (err) => {
+          if (err && /unrecognized subcommand/i.test(err.message || "")) {
+            output.appendLine("\nNote: This version of `vard` does not include the `audit` subcommand yet. Falling back to `vard check`.");
+            runCliToOutput("vard check", ["check", ...getAllowAllArgs(), doc.uri.fsPath], path.dirname(doc.uri.fsPath));
+          }
+        });
+      }
+    }),
+
+    vscode.commands.registerCommand("vard.fix", async () => {
+      const doc = await requireActiveVardDoc();
+      if (!doc) return;
+      const ok = await runCliToOutput(
+        "vard fix",
+        ["fix", ...getAllowAllArgs(), doc.uri.fsPath],
+        path.dirname(doc.uri.fsPath)
+      );
+      if (ok) {
+        vscode.window.showInformationMessage(`Applied Vard quick fixes to ${path.basename(doc.uri.fsPath)}`);
+      }
+    }),
+
+    vscode.commands.registerCommand("vard.format", async () => {
+      await vscode.commands.executeCommand("editor.action.formatDocument");
+    }),
+
+    vscode.commands.registerCommand("vard.test", async () => {
+      const folder = vscode.workspace.workspaceFolders?.[0];
+      const cwd = folder ? folder.uri.fsPath : path.dirname(vscode.window.activeTextEditor?.document.uri.fsPath || ".");
+      await runVardTask("Test", ["test", ...getAllowAllArgs()], cwd);
+    }),
+
+    vscode.commands.registerCommand("vard.newProject", async () => {
+      const name = await vscode.window.showInputBox({
+        prompt: "Enter a new Vard project name",
+        placeHolder: "my-vard-app",
+        validateInput: (val) => {
+          const t = (val || "").trim();
+          if (!t) return "Project name is required";
+          if (/[\\/]/.test(t) || t === "." || t === "..") return "Use a simple directory name without slashes";
+          return null;
+        },
+      });
+      if (!name) return;
+
+      const selected = await vscode.window.showOpenDialog({
+        canSelectFolders: true,
+        canSelectFiles: false,
+        canSelectMany: false,
+        openLabel: "Create Project Here",
+      });
+      if (!selected || selected.length === 0) return;
+
+      const parentDir = selected[0].fsPath;
+      const ok = await runCliToOutput("vard new", ["new", name.trim()], parentDir);
+      if (!ok) return;
+
+      const projectDir = path.join(parentDir, name.trim());
+      const mainFile = path.join(projectDir, "main.vd");
+      const choice = await vscode.window.showInformationMessage(
+        `Created Vard project '${name.trim()}'`,
+        "Open Project",
+        "Open main.vd"
+      );
+      if (choice === "Open Project") {
+        await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(projectDir));
+      } else if (choice === "Open main.vd" && isExistingFile(mainFile)) {
+        const doc = await vscode.workspace.openTextDocument(mainFile);
+        await vscode.window.showTextDocument(doc);
+      }
+    }),
+
+    vscode.commands.registerCommand("vard.restartServer", () => {
+      missingPromptShown = false;
+      restartCount = 0;
+      startLsp();
+    }),
+
+    vscode.commands.registerCommand("vard.showOutput", () => {
+      output.show(true);
+    }),
+
+    vscode.commands.registerCommand("vard.showQuickMenu", async () => {
+      const picked = await vscode.window.showQuickPick(
+        [
+          { label: "$(play) Run Current File", command: "vard.run" },
+          { label: "$(shield) Audit Security Nutrition Label", command: "vard.audit" },
+          { label: "$(check) Check Current File", command: "vard.check" },
+          { label: "$(wand) Apply Quick Fixes", command: "vard.fix" },
+          { label: "$(symbol-ruler) Format Current File", command: "vard.format" },
+          { label: "$(beaker) Run Tests", command: "vard.test" },
+          { label: "$(new-folder) New Project", command: "vard.newProject" },
+          { label: "$(refresh) Restart Language Server", command: "vard.restartServer" },
+          { label: "$(output) Show Vard Output", command: "vard.showOutput" },
+        ],
+        { placeHolder: "Vard Actions" }
+      );
+      if (picked) {
+        await vscode.commands.executeCommand(picked.command);
+      }
     })
   );
 
-  vscode.workspace.textDocuments.forEach(sendDidOpen);
+  // Store shutdown handle for deactivate()
+  context.subscriptions.push({
+    dispose: () => {
+      shuttingDown = true;
+      stopLsp();
+    },
+  });
+
+  startLsp();
 }
 
 function deactivate() {
-  isDeactivating = true;
-  if (restartTimer) {
-    clearTimeout(restartTimer);
-    restartTimer = null;
-  }
-  rejectAllPending("Vard LSP deactivated.");
-  if (lspProc) {
-    sendRpc({ jsonrpc: "2.0", id: nextId++, method: "shutdown", params: null });
-    sendRpc({ jsonrpc: "2.0", method: "exit", params: null });
-    lspProc.kill();
-    lspProc = null;
-  }
+  // Cleanup handled via context.subscriptions dispose hook.
 }
 
-module.exports = { activate, deactivate };
+module.exports = {
+  activate,
+  deactivate,
+  _internal: {
+    LspFramer,
+    resolveVardBinary,
+    toVscodeRange,
+  },
+};

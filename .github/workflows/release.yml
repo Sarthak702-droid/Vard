@@ -1,0 +1,224 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Dry-run version label (e.g. v0.1.0); does not publish a GitHub Release"
+        required: false
+        default: "v0.1.0"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            smoke: true
+            musl: false
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            smoke: true
+            musl: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            smoke: true
+            musl: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            smoke: true
+            musl: false
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            smoke: false
+            musl: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            smoke: true
+            musl: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install musl C toolchain (required by ring for static Linux builds)
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Build release binary (Linux gnu / macOS / Windows)
+        if: "!matrix.musl"
+        run: cargo build --release --locked --bin vard --target ${{ matrix.target }}
+
+      - name: Build release binary (Linux static musl)
+        if: matrix.musl
+        shell: bash
+        run: |
+          CC_VAR="CC_$(echo '${{ matrix.target }}' | tr '-' '_')"
+          env "${CC_VAR}=musl-gcc" cargo build --release --locked --bin vard --target ${{ matrix.target }}
+
+      - name: Smoke-test native binary (Unix)
+        if: matrix.smoke && runner.os != 'Windows'
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/vard"
+          "$BIN" --version
+          TMP_DIR="$(mktemp -d)"
+          TMP_VD="$TMP_DIR/hello.vd"
+          printf 'fn main():\n    terminal.print("hello vard")\n' > "$TMP_VD"
+          OUT="$("$BIN" run "$TMP_VD")"
+          rm -rf "$TMP_DIR"
+          test "$OUT" = "hello vard"
+
+      - name: Smoke-test native binary (Windows)
+        if: matrix.smoke && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $Bin = "target\${{ matrix.target }}\release\vard.exe"
+          & $Bin --version
+          $TmpVd = Join-Path $env:RUNNER_TEMP "hello.vd"
+          Set-Content -Path $TmpVd -Value "fn main():`n    terminal.print(`"hello vard`")"
+          $Out = (& $Bin run $TmpVd).Trim()
+          Remove-Item -Force $TmpVd
+          if ($Out -ne "hello vard") { throw "Unexpected output: $Out" }
+
+      - name: Package archive (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -czf "dist/vard-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" vard
+
+      - name: Package archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "target\${{ matrix.target }}\release\vard.exe" -DestinationPath "dist\vard-${{ matrix.target }}.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+
+  vscode:
+    name: Package VS Code Extension (.vsix)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Test extension
+        run: |
+          node --check editor/vscode/extension.js
+          node editor/vscode/test/extension.test.js
+      - name: Package .vsix
+        shell: bash
+        working-directory: editor/vscode
+        run: |
+          mkdir -p ../../dist
+          VERSION="$(node -p "require('./package.json').version")"
+          npx --yes @vscode/vsce package --no-dependencies --out "../../dist/vard-lang-${VERSION}.vsix"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-vscode
+          path: dist/*.vsix
+          if-no-files-found: error
+
+  release:
+    name: Checksums, Manifests & Publish
+    needs: [build, vscode]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Resolve and validate version
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ github.event.inputs.version }}"
+          fi
+          VERSION="${TAG#v}"
+          CARGO_VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+          echo "Resolved tag=$TAG version=$VERSION cargo_version=$CARGO_VERSION"
+          if [ "${{ github.event_name }}" = "push" ] && [ "$VERSION" != "$CARGO_VERSION" ]; then
+            echo "error: Tag $TAG does not match Cargo.toml version $CARGO_VERSION" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        working-directory: release-assets
+        run: |
+          ls -lh
+          sha256sum vard-*.tar.gz vard-*.zip vard-lang-*.vsix > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Render Homebrew, Winget, and Scoop manifests
+        shell: bash
+        run: |
+          python3 packaging/render_manifests.py \
+            --version "${{ steps.version.outputs.version }}" \
+            --repo "${{ github.repository }}" \
+            --checksums release-assets/SHA256SUMS \
+            --out-dir release-assets
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ steps.version.outputs.tag }}
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release-assets/vard-*.tar.gz
+            release-assets/vard-*.zip
+            release-assets/SHA256SUMS
+            release-assets/vard.rb
+            release-assets/VardLang.Vard.yaml
+            release-assets/vard.json
+            release-assets/vard-lang-*.vsix

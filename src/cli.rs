@@ -627,6 +627,16 @@ fn cmd_upgrade() -> i32 {
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
                     if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
                         println!("Latest release: {tag}");
+                        let latest = tag.strip_prefix('v').unwrap_or(tag);
+                        if latest == current {
+                            println!("You are already on the latest version.");
+                        } else if cfg!(windows) {
+                            println!("Upgrade with:");
+                            println!("  irm https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.ps1 | iex");
+                        } else {
+                            println!("Upgrade with:");
+                            println!("  curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.sh | sh");
+                        }
                         return 0;
                     }
                 }
