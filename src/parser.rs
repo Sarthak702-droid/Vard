@@ -246,9 +246,12 @@ impl Parser {
         };
 
         let mut needs = Vec::new();
+        let mut needs_meta = None;
         if matches!(self.peek_kind(), TokenKind::Needs) {
             self.advance();
-            needs = self.parse_cap_list(false)?;
+            let (parsed_needs, meta) = self.parse_cap_list_with_meta(false)?;
+            needs = parsed_needs;
+            needs_meta = Some(meta);
         }
 
         let colon = self.expect(&TokenKind::Colon, "':'")?;
@@ -265,12 +268,23 @@ impl Parser {
             body,
             span: start.join(end),
             header_colon_pos,
+            needs_meta,
             name_span,
         })
     }
 
     fn parse_cap_list(&mut self, require_brackets: bool) -> Option<Vec<SpannedCap>> {
+        self.parse_cap_list_with_meta(require_brackets)
+            .map(|(caps, _)| caps)
+    }
+
+    fn parse_cap_list_with_meta(
+        &mut self,
+        require_brackets: bool,
+    ) -> Option<(Vec<SpannedCap>, NeedsClauseMeta)> {
         let mut caps = Vec::new();
+        let mut trailing_comma = false;
+        let insert_pos;
         if matches!(self.peek_kind(), TokenKind::LBracket) {
             self.advance();
             if !matches!(self.peek_kind(), TokenKind::RBracket) {
@@ -279,6 +293,7 @@ impl Parser {
                     if matches!(self.peek_kind(), TokenKind::Comma) {
                         self.advance();
                         if matches!(self.peek_kind(), TokenKind::RBracket) {
+                            trailing_comma = true;
                             break;
                         }
                     } else {
@@ -286,7 +301,8 @@ impl Parser {
                     }
                 }
             }
-            self.expect(&TokenKind::RBracket, "']'")?;
+            let rbracket = self.expect(&TokenKind::RBracket, "']'")?;
+            insert_pos = rbracket.span.start;
         } else if require_brackets {
             let tok = self.peek().clone();
             self.diagnostics.push(Diagnostic::error(
@@ -302,13 +318,34 @@ impl Parser {
             loop {
                 caps.push(self.parse_single_cap()?);
                 if matches!(self.peek_kind(), TokenKind::Comma) {
-                    self.advance();
+                    let comma = self.advance().span;
+                    if matches!(self.peek_kind(), TokenKind::Colon | TokenKind::Eof) {
+                        trailing_comma = true;
+                        insert_pos = comma.end;
+                        return Some((
+                            caps,
+                            NeedsClauseMeta {
+                                insert_pos,
+                                non_empty: true,
+                                trailing_comma,
+                            },
+                        ));
+                    }
                 } else {
                     break;
                 }
             }
+            insert_pos = caps.last().map(|c| c.span.end).unwrap_or(self.peek().span.start);
         }
-        Some(caps)
+        let non_empty = !caps.is_empty();
+        Some((
+            caps,
+            NeedsClauseMeta {
+                insert_pos,
+                non_empty,
+                trailing_comma,
+            },
+        ))
     }
 
     fn parse_single_cap(&mut self) -> Option<SpannedCap> {
@@ -1142,21 +1179,49 @@ impl Parser {
         let mut timeout_ms = None;
         let mut retry = 0u32;
         let mut fuel = None;
+        let mut seen_allow = false;
+        let mut seen_timeout = false;
+        let mut seen_retry = false;
+        let mut seen_fuel = false;
 
         while !matches!(self.peek_kind(), TokenKind::Colon | TokenKind::Eof) {
             match self.peek_kind() {
                 TokenKind::Allow => {
-                    self.advance();
+                    let kw = self.advance().span;
+                    if seen_allow {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0205",
+                            "Duplicate 'allow' clause in cell",
+                            &self.file,
+                            kw,
+                            "A cell header may specify `allow [...]` at most once.",
+                            "Combine all capabilities into a single `allow [...]` clause.",
+                        ));
+                        return None;
+                    }
+                    seen_allow = true;
                     allow.extend(self.parse_cap_list(true)?);
                 }
                 TokenKind::Timeout => {
-                    self.advance();
+                    let kw = self.advance().span;
+                    if seen_timeout {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0205",
+                            "Duplicate 'timeout' clause in cell",
+                            &self.file,
+                            kw,
+                            "A cell header may specify `timeout` at most once.",
+                            "Keep only a single `timeout` clause.",
+                        ));
+                        return None;
+                    }
+                    seen_timeout = true;
                     match self.peek_kind().clone() {
-                        TokenKind::Duration(ms) => {
+                        TokenKind::Duration(ms) if ms > 0 => {
                             self.advance();
                             timeout_ms = Some(ms);
                         }
-                        TokenKind::Int(ms) if ms >= 0 => {
+                        TokenKind::Int(ms) if ms > 0 => {
                             self.advance();
                             timeout_ms = Some(ms as u64);
                         }
@@ -1164,10 +1229,10 @@ impl Parser {
                             let tok = self.peek().clone();
                             self.diagnostics.push(Diagnostic::error(
                                 "E0205",
-                                "Expected duration after 'timeout'",
+                                "Expected positive duration after 'timeout'",
                                 &self.file,
                                 tok.span,
-                                "Timeout expects a duration such as '2s', '500ms', or '1m'.",
+                                "Timeout expects a positive duration (> 0) such as '2s', '500ms', or '1m'.",
                                 "Specify e.g. `timeout 2s`.",
                             ));
                             return None;
@@ -1175,7 +1240,19 @@ impl Parser {
                     }
                 }
                 TokenKind::Retry => {
-                    self.advance();
+                    let kw = self.advance().span;
+                    if seen_retry {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0205",
+                            "Duplicate 'retry' clause in cell",
+                            &self.file,
+                            kw,
+                            "A cell header may specify `retry` at most once.",
+                            "Keep only a single `retry` clause.",
+                        ));
+                        return None;
+                    }
+                    seen_retry = true;
                     match self.peek_kind().clone() {
                         TokenKind::Int(n) if n >= 0 => {
                             self.advance();
@@ -1196,7 +1273,19 @@ impl Parser {
                     }
                 }
                 TokenKind::Fuel => {
-                    self.advance();
+                    let kw = self.advance().span;
+                    if seen_fuel {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0205",
+                            "Duplicate 'fuel' clause in cell",
+                            &self.file,
+                            kw,
+                            "A cell header may specify `fuel` at most once.",
+                            "Keep only a single `fuel` clause.",
+                        ));
+                        return None;
+                    }
+                    seen_fuel = true;
                     match self.peek_kind().clone() {
                         TokenKind::Int(n) if n > 0 => {
                             self.advance();

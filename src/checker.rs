@@ -85,7 +85,7 @@ enum CapContext {
         name: String,
         caps: BTreeSet<Capability>,
         header_colon_pos: usize,
-        has_needs_clause: bool,
+        needs_meta: Option<NeedsClauseMeta>,
     },
     Cell {
         caps: BTreeSet<Capability>,
@@ -416,7 +416,7 @@ impl Checker {
             name: f.name.clone(),
             caps: f.needs.iter().map(|c| c.cap).collect(),
             header_colon_pos: f.header_colon_pos,
-            has_needs_clause: !f.needs.is_empty(),
+            needs_meta: f.needs_meta,
         });
 
         let body_ty = self.check_block(&f.body);
@@ -715,14 +715,21 @@ impl Checker {
                 name,
                 caps,
                 header_colon_pos,
-                has_needs_clause,
+                needs_meta,
             } => {
                 if !caps.contains(&cap) {
-                    let fix = if has_needs_clause {
+                    let fix = if let Some(meta) = needs_meta {
+                        let replacement = if !meta.non_empty {
+                            cap.as_str().to_string()
+                        } else if meta.trailing_comma {
+                            format!(" {}", cap.as_str())
+                        } else {
+                            format!(", {}", cap.as_str())
+                        };
                         SuggestedFix {
-                            start: header_colon_pos,
-                            end: header_colon_pos,
-                            replacement: format!(", {}", cap.as_str()),
+                            start: meta.insert_pos,
+                            end: meta.insert_pos,
+                            replacement,
                             description: format!("Add '{}' to `needs` clause of '{name}'", cap.as_str()),
                         }
                     } else {
