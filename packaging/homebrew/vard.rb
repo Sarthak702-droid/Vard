@@ -2,6 +2,7 @@ class Vard < Formula
   desc "Zero-trust, fault-isolated programming language with compile-time capabilities"
   homepage "https://github.com/Sarthak702-droid/Vard"
   url "https://github.com/Sarthak702-droid/Vard/archive/refs/tags/v0.1.0.tar.gz"
+  sha256 "REPLACE_WITH_RELEASE_SHA256"
   license any_of: ["MIT", "Apache-2.0"]
 
   depends_on "rust" => :build
