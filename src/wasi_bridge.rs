@@ -52,8 +52,17 @@ pub fn arbitrate_wit_import(req: &WitImportRequest, policy: &CapabilityPolicy) -
     }
 
     if cap == Capability::Net {
-        if let Some(url) = &req.target_url {
-            if let Some(host) = extract_url_host(url) {
+        match &req.target_url {
+            Some(url) => {
+                let Some(host) = extract_url_host(url) else {
+                    return ArbiterDecision::Deny {
+                        code: "E0403".to_string(),
+                        reason: format!(
+                            "Module '{}' provided invalid or unsupported URL '{url}'",
+                            req.module_name
+                        ),
+                    };
+                };
                 if !policy.permits_host(&host) {
                     return ArbiterDecision::Deny {
                         code: "E0403".to_string(),
@@ -64,6 +73,16 @@ pub fn arbitrate_wit_import(req: &WitImportRequest, policy: &CapabilityPolicy) -
                     };
                 }
             }
+            None if policy.is_net_host_restricted() => {
+                return ArbiterDecision::Deny {
+                    code: "E0403".to_string(),
+                    reason: format!(
+                        "Module '{}' omitted target_url under host-restricted net policy",
+                        req.module_name
+                    ),
+                };
+            }
+            None => {}
         }
     }
 
