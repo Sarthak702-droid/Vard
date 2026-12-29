@@ -698,6 +698,14 @@ fn collect_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_arch = "wasm32")]
+fn cmd_upgrade() -> i32 {
+    let current = env!("CARGO_PKG_VERSION");
+    println!("Current version: vard v{current} (upgrade check unavailable on wasm32)");
+    0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn cmd_upgrade() -> i32 {
     let current = env!("CARGO_PKG_VERSION");
     println!("Current version: vard v{current}");

@@ -326,9 +326,11 @@ pub fn resolve_and_pin_netloc(netloc: &str) -> std::io::Result<Vec<std::net::Soc
 }
 
 /// Custom `ureq::Resolver` that pins validated DNS answers directly at TCP connect time.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HardenedDnsResolver;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ureq::Resolver for HardenedDnsResolver {
     fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
         resolve_and_pin_netloc(netloc)

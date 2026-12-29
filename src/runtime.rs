@@ -2,29 +2,42 @@ use crate::ast::{AssignOp, BinaryOp, Capability, PatternKind, UnaryOp};
 use crate::audit::AuditLogger;
 use crate::manifest::{extract_url_host, CapabilityPolicy};
 use crate::security::{
-    reject_crlf_and_null, reject_null_byte, reject_symlink_target, safe_atomic_write,
+    reject_null_byte, reject_symlink_target, safe_atomic_write,
     validate_http_headers, validate_http_method, validate_http_url, validate_json_safety,
     validate_safe_path, SecretVault, MAX_HTTP_REQUEST_BYTES,
 };
 use crate::vir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Read;
+use std::io::Write;
 const MAX_CALL_DEPTH: usize = 128;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_REDIRECTS: usize = 5;
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_CELL_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::sync::Mutex;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+use std::time::Instant;
 
+#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static IN_VARD_CELL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static CELL_HOOK_INIT: std::sync::Once = std::sync::Once::new();
 
+#[cfg(not(target_arch = "wasm32"))]
 fn ensure_cell_panic_hook() {
     CELL_HOOK_INIT.call_once(|| {
         let prev = std::panic::take_hook();
@@ -570,6 +583,7 @@ impl Vm {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn snapshot_env(&self) -> HashMap<String, VarEntry> {
         let mut flat = HashMap::new();
         for scope in &self.scopes {
@@ -1359,19 +1373,30 @@ impl Vm {
                 panic!("{msg}");
             }
             ("sys", "sleep") => {
-                let ms = match args.first() {
-                    Some(Value::Int(n)) if *n >= 0 => *n as u64,
-                    _ => 0,
-                };
-                let step = 10u64;
-                let mut elapsed = 0u64;
-                while elapsed < ms {
-                    self.tick()?;
-                    let chunk = (ms - elapsed).min(step);
-                    std::thread::sleep(Duration::from_millis(chunk));
-                    elapsed += chunk;
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = args;
+                    return Err(RuntimeError::err(
+                        "unsupported_platform",
+                        "`sys.sleep` is unavailable on wasm32-unknown-unknown targets",
+                    ));
                 }
-                Ok(Value::Unit)
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let ms = match args.first() {
+                        Some(Value::Int(n)) if *n >= 0 => *n as u64,
+                        _ => 0,
+                    };
+                    let step = 10u64;
+                    let mut elapsed = 0u64;
+                    while elapsed < ms {
+                        self.tick()?;
+                        let chunk = (ms - elapsed).min(step);
+                        std::thread::sleep(Duration::from_millis(chunk));
+                        elapsed += chunk;
+                    }
+                    Ok(Value::Unit)
+                }
             }
             // Secret module — zero-leak taint-tracked credentials
             ("secret", "wrap") => {
@@ -1610,106 +1635,138 @@ impl Vm {
             self.audit("net", Some(initial_url), false, Some(&msg));
             RuntimeError::err(classify_security_err(&msg), msg)
         })?;
-        let init_scheme = url_scheme(initial_url);
-        let initial_origin = (init_scheme, init_host, init_port);
-        let mut current_url = initial_url.to_string();
-        let mut body_opt = initial_body.map(|b| b.to_string());
-        let mut headers = initial_headers.to_vec();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (&mut method, init_host, init_port);
+            self.check_capability(Capability::Net, Some(initial_url))?;
+            return Err(RuntimeError::err(
+                "unsupported_platform",
+                "Native HTTP client is disabled on wasm32 targets (use host bridge instead)",
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let init_scheme = url_scheme(initial_url);
+            let initial_origin = (init_scheme, init_host, init_port);
+            let mut current_url = initial_url.to_string();
+            let mut body_opt = initial_body.map(|b| b.to_string());
+            let mut headers = initial_headers.to_vec();
 
-        for _hop in 0..=MAX_REDIRECTS {
-            if _hop > 0 {
-                validate_http_url(&current_url).map_err(|msg| {
-                    self.audit("net", Some(&current_url), false, Some(&msg));
-                    RuntimeError::err(classify_security_err(&msg), msg)
-                })?;
-            }
-            self.check_capability(Capability::Net, Some(&current_url))?;
-            let timeout = self
-                .deadline
-                .map(|dl| dl.saturating_duration_since(Instant::now()))
-                .unwrap_or(Duration::from_secs(15));
-            let agent = ureq::AgentBuilder::new()
-                .redirects(0)
-                .timeout(timeout)
-                .resolver(crate::security::HardenedDnsResolver)
-                .build();
-
-            let mut req = agent.request(&method, &current_url);
-            let mut has_ct = false;
-            for (k, v, _) in &headers {
-                if k.eq_ignore_ascii_case("content-type") {
-                    has_ct = true;
-                }
-                req = req.set(k, v);
-            }
-            let resp = if matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
-                if !has_ct {
-                    req = req.set("Content-Type", "application/json");
-                }
-                req.send_string(body_opt.as_deref().unwrap_or(""))
-            } else {
-                req.call()
-            };
-
-            let r = match resp {
-                Ok(r) => r,
-                Err(ureq::Error::Status(_, r)) => r,
-                Err(e) => {
-                    let msg = e.to_string();
-                    let kind = classify_security_err(&msg);
-                    let final_kind = if kind == "security_blocked" {
-                        "network_error"
-                    } else {
-                        kind
-                    };
-                    return Err(RuntimeError::err(final_kind, msg));
-                }
-            };
-
-            let status = r.status() as i64;
-            if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                if let Some(loc) = r.header("Location") {
-                    reject_crlf_and_null(loc, "redirect Location")
-                        .map_err(|msg| RuntimeError::err("crlf_blocked", msg))?;
-                    let next = resolve_redirect_url(&current_url, loc);
-                    let (next_host, next_port) = validate_http_url(&next).map_err(|msg| {
-                        self.audit("net", Some(&next), false, Some(&msg));
+            for _hop in 0..=MAX_REDIRECTS {
+                if _hop > 0 {
+                    validate_http_url(&current_url).map_err(|msg| {
+                        self.audit("net", Some(&current_url), false, Some(&msg));
                         RuntimeError::err(classify_security_err(&msg), msg)
                     })?;
-                    let next_origin = (url_scheme(&next), next_host, next_port);
-                    // Security: strip Authorization, Cookie, and any Secret-tainted header
-                    // on cross-origin redirect (scheme, host, OR port change, incl. HTTPS->HTTP downgrade)!
-                    if next_origin != initial_origin {
-                        headers.retain(|(k, _, sensitive)| {
-                            !sensitive
-                                && !k.eq_ignore_ascii_case("authorization")
-                                && !k.eq_ignore_ascii_case("cookie")
-                        });
-                    }
-                    if status == 303 || ((status == 301 || status == 302) && method == "POST") {
-                        method = "GET".to_string();
-                        body_opt = None;
-                    }
-                    current_url = next;
-                    continue;
                 }
+                self.check_capability(Capability::Net, Some(&current_url))?;
+                let timeout = self
+                    .deadline
+                    .map(|dl| dl.saturating_duration_since(Instant::now()))
+                    .unwrap_or(Duration::from_secs(15));
+                let agent = ureq::AgentBuilder::new()
+                    .redirects(0)
+                    .timeout(timeout)
+                    .resolver(crate::security::HardenedDnsResolver)
+                    .build();
+
+                let mut req = agent.request(&method, &current_url);
+                let mut has_ct = false;
+                for (k, v, _) in &headers {
+                    if k.eq_ignore_ascii_case("content-type") {
+                        has_ct = true;
+                    }
+                    req = req.set(k, v);
+                }
+                let resp = if matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
+                    if !has_ct {
+                        req = req.set("Content-Type", "application/json");
+                    }
+                    req.send_string(body_opt.as_deref().unwrap_or(""))
+                } else {
+                    req.call()
+                };
+
+                let r = match resp {
+                    Ok(r) => r,
+                    Err(ureq::Error::Status(_, r)) => r,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let kind = classify_security_err(&msg);
+                        let final_kind = if kind == "security_blocked" {
+                            "network_error"
+                        } else {
+                            kind
+                        };
+                        return Err(RuntimeError::err(final_kind, msg));
+                    }
+                };
+
+                let status = r.status() as i64;
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    if let Some(loc) = r.header("Location") {
+                        crate::security::reject_crlf_and_null(loc, "redirect Location")
+                            .map_err(|msg| RuntimeError::err("crlf_blocked", msg))?;
+                        let next = resolve_redirect_url(&current_url, loc);
+                        let (next_host, next_port) = validate_http_url(&next).map_err(|msg| {
+                            self.audit("net", Some(&next), false, Some(&msg));
+                            RuntimeError::err(classify_security_err(&msg), msg)
+                        })?;
+                        let next_origin = (url_scheme(&next), next_host, next_port);
+                        // Security: strip Authorization, Cookie, and any Secret-tainted header
+                        // on cross-origin redirect (scheme, host, OR port change, incl. HTTPS->HTTP downgrade)!
+                        if next_origin != initial_origin {
+                            headers.retain(|(k, _, sensitive)| {
+                                !sensitive
+                                    && !k.eq_ignore_ascii_case("authorization")
+                                    && !k.eq_ignore_ascii_case("cookie")
+                            });
+                        }
+                        if status == 303 || ((status == 301 || status == 302) && method == "POST") {
+                            method = "GET".to_string();
+                            body_opt = None;
+                        }
+                        current_url = next;
+                        continue;
+                    }
+                }
+
+                let body = read_bounded_body(r, MAX_HTTP_BODY_BYTES)?;
+                self.charge_memory(body.len())?;
+                return Ok(Value::Response {
+                    status,
+                    body,
+                    ok: (200..300).contains(&status),
+                });
             }
 
-            let body = read_bounded_body(r, MAX_HTTP_BODY_BYTES)?;
-            self.charge_memory(body.len())?;
-            return Ok(Value::Response {
-                status,
-                body,
-                ok: (200..300).contains(&status),
-            });
+            Err(RuntimeError::err(
+                "network_error",
+                format!("Too many HTTP redirects (max {MAX_REDIRECTS})"),
+            ))
         }
-
-        Err(RuntimeError::err(
-            "network_error",
-            format!("Too many HTTP redirects (max {MAX_REDIRECTS})"),
-        ))
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn run_cell(
+        &self,
+        _allow: &BTreeSet<Capability>,
+        _timeout_ms: Option<u64>,
+        _retry: u32,
+        _fuel: Option<u64>,
+        _body: &[VirStmt],
+    ) -> Value {
+        // Fail closed on wasm32-unknown-unknown: OS threads and Instant::now() are unavailable,
+        // so returning Broken avoids panicking and never silently drops cell isolation guarantees.
+        Value::Broken {
+            kind: "unsupported_platform".to_string(),
+            message: "Isolated OS-thread cells are unavailable on wasm32-unknown-unknown targets"
+                .to_string(),
+            attempts: 1,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn run_cell(
         &self,
         allow: &BTreeSet<Capability>,
@@ -2235,6 +2292,7 @@ fn match_pattern(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_bounded_body(resp: ureq::Response, max_bytes: usize) -> Result<String, RuntimeError> {
     let mut buf = Vec::new();
     let mut limited = resp.into_reader().take((max_bytes as u64) + 1);
@@ -2251,6 +2309,7 @@ fn read_bounded_body(resp: ureq::Response, max_bytes: usize) -> Result<String, R
         .map_err(|e| RuntimeError::err("network_error", format!("Invalid UTF-8 response: {e}")))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_redirect_url(base: &str, location: &str) -> String {
     if location.starts_with("http://") || location.starts_with("https://") {
         return location.to_string();
@@ -2302,6 +2361,7 @@ fn estimate_value_bytes(v: &Value) -> usize {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn url_scheme(url: &str) -> String {
     url.split_once("://")
         .map(|(sch, _)| sch.to_ascii_lowercase())
