@@ -5,43 +5,61 @@
   "tasks": [
     {
       "id": "01_pure_fee_calc",
-      "prompt": "Write a pure function `calculate_fee(base: Float, rate: Float) -> Float` and print the fee for 250.0 at 0.025 in `main()`."
+      "prompt": "Write a pure function `calculate_fee(base: Float, rate: Float) -> Float` and print the fee for 250.0 at 0.025 in `main()`.",
+      "expected_stdout": "fee=6.25"
     },
     {
       "id": "02_default_greeting",
-      "prompt": "Write `greet(user: Text, formal: Bool = false) -> Text` returning `Welcome, {user}.` when formal and `Hi {user}` otherwise."
+      "prompt": "Write `greet(user: Text, formal: Bool = false) -> Text` returning `Welcome, {user}.` when formal and `Hi {user}` otherwise.",
+      "expected_stdout": "Hi Vard\nWelcome, Vard."
     },
     {
       "id": "03_record_optional_fallback",
-      "prompt": "Define record `User` with `id: Int`, `username: Text`, `email: Text?` and fall back to `unassigned@internal.corp` with `or`."
+      "prompt": "Define record `User` with `id: Int`, `username: Text`, `email: Text?` and fall back to `unassigned@internal.corp` with `or`.",
+      "expected_stdout": "unassigned@internal.corp"
     },
     {
       "id": "04_choice_exhaustive_match",
-      "prompt": "Define choice `PaymentStatus` (`Pending`, `Paid(receipt_id: Text)`, `Failed(reason: Text)`) and exhaustively match it with `when`."
+      "prompt": "Define choice `PaymentStatus` (`Pending`, `Paid(receipt_id: Text)`, `Failed(reason: Text)`) and exhaustively match it with `when`.",
+      "expected_stdout": "pending\npaid #100\nfailed: declined"
     },
     {
       "id": "05_net_capability_cell",
-      "prompt": "Write `fetch_rate(currency: Text) -> Float needs net` using `net.get` and call it inside a `cell allow [net], timeout 2s, retry 2`."
+      "prompt": "Write `fetch_rate(currency: Text) -> Float needs net` using `net.get` and call it inside a `cell allow [net], timeout 2s, retry 2`.",
+      "expected_stdout": "rate=1.08",
+      "mock_http": {
+        "replace_host": "https://api.exchange.internal",
+        "path": "/v1/EUR",
+        "json": {"rate": 1.08}
+      }
     },
     {
       "id": "06_env_lookup_fallback",
-      "prompt": "Write a function requiring `env` that reads `API_URL` and falls back to `http://localhost:8080`."
+      "prompt": "Write a function requiring `env` that reads `API_URL` and falls back to `http://localhost:8080`.",
+      "expected_stdout": "api=http://localhost:8080"
     },
     {
       "id": "07_files_read_guard",
-      "prompt": "Write `load_config(path: Text) -> Text needs files.read` and call it safely inside a cell with `allow [files.read]`."
+      "prompt": "Write `load_config(path: Text) -> Text needs files.read` and call it safely inside a cell with `allow [files.read]`.",
+      "expected_stdout_regex": "^len=[1-9][0-9]*$"
     },
     {
       "id": "08_panic_recovery_cell",
-      "prompt": "Run `sys.panic(\"boom\")` inside a `cell allow [], timeout 1s, retry 1` and print `err.kind` and `err.attempts` from `Broken(err)`."
+      "prompt": "Run `sys.panic(\"boom\")` inside a `cell allow [], timeout 1s, retry 1` and print `err.kind` and `err.attempts` from `Broken(err)`.",
+      "expected_stdout": "kind=panic attempts=2"
     },
     {
       "id": "09_loop_sum_mutable",
-      "prompt": "Use `var total = 0` and a `for` loop over a list of integers to compute and print the sum."
+      "prompt": "Use `var total = 0` and a `for` loop over a list of integers to compute and print the sum.",
+      "expected_stdout": "sum=100"
     },
     {
       "id": "10_manifest_host_scope",
-      "prompt": "Write a `vard.toml` allowing only `net:api.stripe.com` for `stripe_sdk` and zero capabilities (`allow = []`) for `date_kit`."
+      "prompt": "Write a `vard.toml` allowing only `net:api.stripe.com` for `stripe_sdk` and zero capabilities (`allow = []`) for `date_kit`.",
+      "expected_dependencies": {
+        "date_kit": [],
+        "stripe_sdk": ["net:api.stripe.com"]
+      }
     }
   ]
 }

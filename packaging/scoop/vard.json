@@ -1,0 +1,23 @@
+{
+  "version": "0.1.0",
+  "description": "Zero-trust, fault-isolated programming language with compile-time capabilities",
+  "homepage": "https://github.com/Sarthak702-droid/Vard",
+  "license": "MIT OR Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/Sarthak702-droid/Vard/releases/download/v0.1.0/vard-x86_64-pc-windows-msvc.zip",
+      "hash": "REPLACE_WITH_RELEASE_SHA256"
+    }
+  },
+  "bin": "vard.exe",
+  "checkver": {
+    "github": "https://github.com/Sarthak702-droid/Vard"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/Sarthak702-droid/Vard/releases/download/v$version/vard-x86_64-pc-windows-msvc.zip"
+      }
+    }
+  }
+}

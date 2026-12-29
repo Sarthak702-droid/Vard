@@ -1,0 +1,110 @@
+{
+  "Main Function": {
+    "prefix": "main",
+    "body": [
+      "fn main():",
+      "    ${0:terminal.print(\"hello vard\")}"
+    ],
+    "description": "Entrypoint main function"
+  },
+  "Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name}(${2:params}) -> ${3:Text}:",
+      "    ${0:}"
+    ],
+    "description": "Define a pure Vard function"
+  },
+  "Function with Capabilities": {
+    "prefix": "fnn",
+    "body": [
+      "fn ${1:name}(${2:params}) -> ${3:Text} needs [${4:net}]:",
+      "    ${0:}"
+    ],
+    "description": "Define a capability-declared Vard function"
+  },
+  "Isolated Cell": {
+    "prefix": "cell",
+    "body": [
+      "cell allow [${1:net}], timeout ${2:2s}, retry ${3:1}:",
+      "    ${0:}"
+    ],
+    "description": "Isolated fault-domain cell with explicit capabilities, timeout, and retry"
+  },
+  "When Match Result": {
+    "prefix": "whenr",
+    "body": [
+      "when ${1:result}:",
+      "    Ok(${2:val}) => ${3:val}",
+      "    Broken(${4:err}) => ${0:}"
+    ],
+    "description": "Exhaustive pattern match over Ok/Broken Result"
+  },
+  "When Match": {
+    "prefix": "when",
+    "body": [
+      "when ${1:value}:",
+      "    ${2:pattern} => ${3:expr}",
+      "    _ => ${0:}"
+    ],
+    "description": "Exhaustive pattern match"
+  },
+  "Record Type": {
+    "prefix": "record",
+    "body": [
+      "record ${1:Name}:",
+      "    ${2:field}: ${3:Text}"
+    ],
+    "description": "Define an immutable record type"
+  },
+  "Choice Type": {
+    "prefix": "choice",
+    "body": [
+      "choice ${1:State}:",
+      "    ${2:Ready}",
+      "    ${3:Failed}(${4:Text})"
+    ],
+    "description": "Define a tagged union choice type"
+  },
+  "Import Stdlib": {
+    "prefix": "imp",
+    "body": [
+      "import std.${1|secret,crypto,base64,regex,csv,json,toml,url,path,text,collections,time,math,rand,uuid,log,assert,http,files,env|}"
+    ],
+    "description": "Import a Vard standard library module"
+  },
+  "Secret from Env": {
+    "prefix": "secenv",
+    "body": [
+      "${1:api_key} = secret.from_env(\"${2:API_KEY}\") or secret.wrap(\"${3:dev-key}\")",
+      "${4:auth} = secret.bearer(${1:api_key})"
+    ],
+    "description": "Load a taint-tracked Secret from environment with fallback"
+  },
+  "HTTP GET with Secret": {
+    "prefix": "httpget",
+    "body": [
+      "res = http.get(\"${1:https://api.example.com/data}\", {\"Authorization\": ${2:auth}})",
+      "${0:res.text}"
+    ],
+    "description": "Make an SSRF-safe HTTP GET request"
+  },
+  "If / Else": {
+    "prefix": "ife",
+    "body": [
+      "if ${1:condition}:",
+      "    ${2:}",
+      "else:",
+      "    ${0:}"
+    ],
+    "description": "If/else branch"
+  },
+  "For Loop": {
+    "prefix": "for",
+    "body": [
+      "for ${1:item} in ${2:items}:",
+      "    ${0:}"
+    ],
+    "description": "For-in loop"
+  }
+}

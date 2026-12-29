@@ -248,7 +248,7 @@ fn diagnose_document(uri: &str, text: &str) -> Vec<Diagnostic> {
                             }
                         }
                     }
-                    let pol = match manifest.policy() {
+                    let pol = match manifest.policy_at(manifest_path.parent()) {
                         Ok(p) => p,
                         Err(e) => {
                             extra_diags.push(Diagnostic::error(

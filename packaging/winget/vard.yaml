@@ -1,3 +1,6 @@
+# Template manifest. On each tagged GitHub release, `.github/workflows/release.yml`
+# runs `packaging/render_manifests.py` to attach `VardLang.Vard.yaml` with the
+# real release SHA-256 checksum (no manual editing required).
 PackageIdentifier: VardLang.Vard
 PackageVersion: 0.1.0
 PackageLocale: en-US
