@@ -104,10 +104,11 @@ fi
 fetch_file() {
   _url="$1"
   _out="$2"
+  _max_bytes="${3:-104857600}"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 2 "$_url" -o "$_out"
+    curl --proto "=https" --tlsv1.2 --max-filesize "$_max_bytes" -fsSL --retry 2 "$_url" -o "$_out"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$_out" "$_url"
+    wget --https-only -qO "$_out" "$_url"
   else
     echo "error: Either curl or wget is required to download Vard." >&2
     return 1
@@ -189,6 +190,7 @@ detect_target() {
 mkdir -p "$BIN_DIR" "$VARD_HOME/cache/store/v1" "$VARD_HOME/registries/index.vard.dev"
 
 TMP_DIR="$(mktemp -d)"
+chmod 0700 "$TMP_DIR"
 cleanup() {
   rm -rf "$TMP_DIR"
 }
@@ -217,8 +219,8 @@ else
 
   echo "Installing Vard ($VERSION, $TARGET) to $BIN_DIR/vard..."
 
-  if fetch_file "$ARCHIVE_URL" "$TMP_ARCHIVE" 2>/dev/null; then
-    if ! fetch_file "$SUMS_URL" "$TMP_SUMS" 2>/dev/null; then
+  if fetch_file "$ARCHIVE_URL" "$TMP_ARCHIVE" 104857600 2>/dev/null; then
+    if ! fetch_file "$SUMS_URL" "$TMP_SUMS" 1048576 2>/dev/null; then
       echo "error: Downloaded archive but could not fetch SHA256SUMS from $SUMS_URL (refusing unverified install)." >&2
       exit 1
     fi
@@ -238,18 +240,24 @@ else
     fi
     echo "Verified SHA-256 checksum."
 
+    # Reject unsafe tar paths (absolute paths or parent traversal) before extracting
+    if tar -tzf "$TMP_ARCHIVE" | grep -Eq '(^/|\.\./|/\.\.$|^\.\.$)'; then
+      echo "error: Refusing to extract archive $ARCHIVE_NAME containing unsafe path entries." >&2
+      exit 1
+    fi
+
     TMP_EXTRACT="$TMP_DIR/extract"
     mkdir -p "$TMP_EXTRACT"
     tar -xzf "$TMP_ARCHIVE" -C "$TMP_EXTRACT"
 
     EXTRACTED_BIN="$(find "$TMP_EXTRACT" -type f -name vard | head -n 1)"
-    if [ -z "$EXTRACTED_BIN" ] || [ ! -f "$EXTRACTED_BIN" ]; then
-      echo "error: Archive $ARCHIVE_NAME did not contain a 'vard' binary." >&2
+    if [ -z "$EXTRACTED_BIN" ] || [ ! -f "$EXTRACTED_BIN" ] || [ -L "$EXTRACTED_BIN" ]; then
+      echo "error: Archive $ARCHIVE_NAME did not contain a regular 'vard' binary." >&2
       exit 1
     fi
 
     cp "$EXTRACTED_BIN" "$BIN_DIR/vard.tmp"
-    chmod +x "$BIN_DIR/vard.tmp"
+    chmod 0755 "$BIN_DIR/vard.tmp"
     mv -f "$BIN_DIR/vard.tmp" "$BIN_DIR/vard"
   elif is_local_vard_repo && command -v cargo >/dev/null 2>&1; then
     echo "Prebuilt release not found at $ARCHIVE_URL; building from local source instead."

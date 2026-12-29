@@ -15,8 +15,26 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    name: Test & Verify Before Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run cargo test
+        run: cargo test --workspace --locked
+      - name: Verify examples pass `vard check`
+        run: cargo run -- check examples/
+      - name: Validate installer & manifest scripts
+        run: |
+          sh -n install.sh
+          sh -n playground/build_wasm.sh
+          python3 -m py_compile packaging/render_manifests.py
+
   build:
     name: Build (${{ matrix.target }})
+    needs: test
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -119,7 +137,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Compress-Archive -Path "target\${{ matrix.target }}\release\vard.exe" -DestinationPath "dist\vard-${{ matrix.target }}.zip" -Force
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-${{ matrix.target }}
           path: dist/*
@@ -128,10 +146,11 @@ jobs:
 
   vscode:
     name: Package VS Code Extension (.vsix)
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - name: Test extension
@@ -145,18 +164,20 @@ jobs:
           mkdir -p ../../dist
           VERSION="$(node -p "require('./package.json').version")"
           npx --yes @vscode/vsce package --no-dependencies --out "../../dist/vard-lang-${VERSION}.vsix"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-vscode
           path: dist/*.vsix
           if-no-files-found: error
 
   release:
-    name: Checksums, Manifests & Publish
+    name: Checksums, Manifests, Attest & Publish
     needs: [build, vscode]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -179,7 +200,7 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: dist-*
           path: release-assets
@@ -202,15 +223,24 @@ jobs:
             --checksums release-assets/SHA256SUMS \
             --out-dir release-assets
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-bundle-${{ steps.version.outputs.tag }}
           path: release-assets/*
           if-no-files-found: error
 
+      - name: Attest build provenance (Sigstore/SLSA)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            release-assets/vard-*.tar.gz
+            release-assets/vard-*.zip
+            release-assets/vard-lang-*.vsix
+
       - name: Publish GitHub Release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           generate_release_notes: true
