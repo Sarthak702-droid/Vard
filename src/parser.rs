@@ -9,18 +9,28 @@ pub fn parse(source: &str, file: &str) -> (Program, Vec<Diagnostic>) {
         pos: 0,
         file: file.to_string(),
         diagnostics: Vec::new(),
+        depth: 0,
     };
     let program = parser.parse_program();
     diagnostics.extend(parser.diagnostics);
     (program, diagnostics)
 }
 
-pub fn parse_tokens(tokens: Vec<Token>, file: &str) -> (Program, Vec<Diagnostic>) {
+const MAX_PARSE_DEPTH: usize = 128;
+
+pub fn parse_tokens(mut tokens: Vec<Token>, file: &str) -> (Program, Vec<Diagnostic>) {
+    if tokens.is_empty() {
+        tokens.push(Token {
+            kind: TokenKind::Eof,
+            span: Span::empty(),
+        });
+    }
     let mut parser = Parser {
         tokens,
         pos: 0,
         file: file.to_string(),
         diagnostics: Vec::new(),
+        depth: 0,
     };
     let program = parser.parse_program();
     (program, parser.diagnostics)
@@ -31,13 +41,33 @@ struct Parser {
     pos: usize,
     file: String,
     diagnostics: Vec<Diagnostic>,
+    depth: usize,
 }
 
 impl Parser {
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            let span = self.peek().span;
+            self.diagnostics.push(Diagnostic::error(
+                "E0201",
+                "Maximum nesting depth exceeded",
+                &self.file,
+                span,
+                format!("Expression or block nesting exceeded limit ({MAX_PARSE_DEPTH})."),
+                "Flatten deeply nested expressions or blocks.",
+            ));
+            return None;
+        }
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        out
+    }
+
     fn peek(&self) -> &Token {
         self.tokens
             .get(self.pos)
-            .unwrap_or_else(|| self.tokens.last().unwrap())
+            .unwrap_or_else(|| self.tokens.last().expect("parser initialized with Eof token"))
     }
 
     fn peek_kind(&self) -> &TokenKind {
@@ -284,8 +314,7 @@ impl Parser {
     ) -> Option<(Vec<SpannedCap>, NeedsClauseMeta)> {
         let mut caps = Vec::new();
         let mut trailing_comma = false;
-        let insert_pos;
-        if matches!(self.peek_kind(), TokenKind::LBracket) {
+        let insert_pos = if matches!(self.peek_kind(), TokenKind::LBracket) {
             self.advance();
             if !matches!(self.peek_kind(), TokenKind::RBracket) {
                 loop {
@@ -302,7 +331,7 @@ impl Parser {
                 }
             }
             let rbracket = self.expect(&TokenKind::RBracket, "']'")?;
-            insert_pos = rbracket.span.start;
+            rbracket.span.start
         } else if require_brackets {
             let tok = self.peek().clone();
             self.diagnostics.push(Diagnostic::error(
@@ -321,11 +350,10 @@ impl Parser {
                     let comma = self.advance().span;
                     if matches!(self.peek_kind(), TokenKind::Colon | TokenKind::Eof) {
                         trailing_comma = true;
-                        insert_pos = comma.end;
                         return Some((
                             caps,
                             NeedsClauseMeta {
-                                insert_pos,
+                                insert_pos: comma.end,
                                 non_empty: true,
                                 trailing_comma,
                             },
@@ -335,8 +363,8 @@ impl Parser {
                     break;
                 }
             }
-            insert_pos = caps.last().map(|c| c.span.end).unwrap_or(self.peek().span.start);
-        }
+            caps.last().map(|c| c.span.end).unwrap_or(self.peek().span.start)
+        };
         let non_empty = !caps.is_empty();
         Some((
             caps,
@@ -520,6 +548,10 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Option<Vec<Stmt>> {
+        self.with_depth(|p| p.parse_block_inner())
+    }
+
+    fn parse_block_inner(&mut self) -> Option<Vec<Stmt>> {
         if matches!(self.peek_kind(), TokenKind::Newline) {
             self.skip_newlines();
             if !matches!(self.peek_kind(), TokenKind::Indent) {
@@ -749,6 +781,10 @@ impl Parser {
     }
 
     fn parse_expr(&mut self, min_bp: u8) -> Option<Expr> {
+        self.with_depth(|p| p.parse_expr_inner(min_bp))
+    }
+
+    fn parse_expr_inner(&mut self, min_bp: u8) -> Option<Expr> {
         let mut left = self.parse_prefix()?;
 
         loop {
@@ -850,6 +886,10 @@ impl Parser {
     }
 
     fn parse_prefix(&mut self) -> Option<Expr> {
+        self.with_depth(|p| p.parse_prefix_inner())
+    }
+
+    fn parse_prefix_inner(&mut self) -> Option<Expr> {
         let tok = self.peek().clone();
         match tok.kind {
             TokenKind::Int(v) => {
@@ -909,6 +949,7 @@ impl Parser {
                                 pos: 0,
                                 file: self.file.clone(),
                                 diagnostics: Vec::new(),
+                                depth: self.depth + 1,
                             };
                             if let Some(expr) = sub_parser.parse_expr(0) {
                                 interp.push(InterpPart::Expr(expr));
@@ -1026,6 +1067,10 @@ impl Parser {
     }
 
     fn parse_when_expr(&mut self) -> Option<Expr> {
+        self.with_depth(|p| p.parse_when_expr_inner())
+    }
+
+    fn parse_when_expr_inner(&mut self) -> Option<Expr> {
         let start = self.advance().span; // when
         let subject = self.parse_expr(0)?;
         self.expect(&TokenKind::Colon, "':'")?;
@@ -1174,6 +1219,10 @@ impl Parser {
     }
 
     fn parse_cell_expr(&mut self) -> Option<Expr> {
+        self.with_depth(|p| p.parse_cell_expr_inner())
+    }
+
+    fn parse_cell_expr_inner(&mut self) -> Option<Expr> {
         let start = self.advance().span; // cell
         let mut allow = Vec::new();
         let mut timeout_ms = None;

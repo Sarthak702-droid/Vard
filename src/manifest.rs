@@ -74,13 +74,22 @@ impl CapabilityPolicy {
     }
 
     pub fn from_allow_list(rules: &[String]) -> Result<Self, String> {
+        Self::from_allow_list_with_base(rules, None)
+    }
+
+    pub fn from_allow_list_with_base(
+        rules: &[String],
+        base_dir: Option<&Path>,
+    ) -> Result<Self, String> {
         let mut allowed_caps = BTreeSet::new();
         let mut allowed_net_hosts = BTreeSet::new();
         let mut net_host_restricted = false;
         let mut allowed_read_paths = Vec::new();
         let mut files_read_restricted = false;
+        let mut bare_files_read = false;
         let mut allowed_write_paths = Vec::new();
         let mut files_write_restricted = false;
+        let mut bare_files_write = false;
 
         for rule in rules {
             let trimmed = rule.trim();
@@ -94,22 +103,40 @@ impl CapabilityPolicy {
                     return Err("Empty path in 'files.read:' capability rule".to_string());
                 }
                 allowed_caps.insert(Capability::FilesRead);
-                allowed_read_paths.push(resolve_policy_root(Path::new(dir)));
+                allowed_read_paths.push(resolve_policy_root(Path::new(dir), base_dir));
                 files_read_restricted = true;
             } else if let Some(dir) = trimmed.strip_prefix("files.write:") {
                 if dir.is_empty() {
                     return Err("Empty path in 'files.write:' capability rule".to_string());
                 }
                 allowed_caps.insert(Capability::FilesWrite);
-                allowed_write_paths.push(resolve_policy_root(Path::new(dir)));
+                allowed_write_paths.push(resolve_policy_root(Path::new(dir), base_dir));
                 files_write_restricted = true;
             } else if let Some(cap) = Capability::from_dotted(trimmed) {
+                match cap {
+                    Capability::FilesRead => bare_files_read = true,
+                    Capability::FilesWrite => bare_files_write = true,
+                    _ => {}
+                }
                 allowed_caps.insert(cap);
             } else {
                 return Err(format!(
                     "Unknown capability rule '{trimmed}' in vard.toml (valid: net, net:<host>, files.read, files.read:<dir>, files.write, files.write:<dir>, env)"
                 ));
             }
+        }
+
+        if bare_files_read && files_read_restricted {
+            return Err(
+                "Ambiguous capability policy: do not mix bare 'files.read' with scoped 'files.read:<dir>' rules"
+                    .to_string(),
+            );
+        }
+        if bare_files_write && files_write_restricted {
+            return Err(
+                "Ambiguous capability policy: do not mix bare 'files.write' with scoped 'files.write:<dir>' rules"
+                    .to_string(),
+            );
         }
 
         Ok(Self {
@@ -178,59 +205,157 @@ impl CapabilityPolicy {
     /// (`files.read:<dir>` or `files.write:<dir>`), blocking `..` traversal and
     /// symlinks resolving outside allowed roots.
     pub fn permits_path(&self, cap: Capability, raw_path: &str) -> bool {
+        self.resolve_permitted_path(cap, raw_path).is_some()
+    }
+
+    /// Validates `raw_path` against scoped `files.read:<dir>` / `files.write:<dir>` rules
+    /// and returns the resolved symlink-free path for immediate use (minimizing TOCTOU).
+    pub fn resolve_permitted_path(&self, cap: Capability, raw_path: &str) -> Option<PathBuf> {
         if !self.permits(cap) {
-            return false;
+            return None;
         }
         let (restricted, roots) = match cap {
             Capability::FilesRead => (self.files_read_restricted, &self.allowed_read_paths),
             Capability::FilesWrite => (self.files_write_restricted, &self.allowed_write_paths),
-            _ => return true,
+            _ => return Some(PathBuf::from(raw_path)),
         };
+        let target = resolve_target_path(Path::new(raw_path))?;
         if !restricted {
-            return true;
+            return Some(target);
         }
+        if roots.iter().any(|root| target.starts_with(root)) {
+            Some(target)
+        } else {
+            None
+        }
+    }
 
-        let target = resolve_target_path(Path::new(raw_path));
-        let Some(target) = target else {
-            return false;
+    /// Validates `raw_path` for deletion without dereferencing a trailing symlink so
+    /// `files.delete` removes the link entry itself while confining the parent directory
+    /// to allowed roots.
+    pub fn resolve_permitted_delete_path(&self, cap: Capability, raw_path: &str) -> Option<PathBuf> {
+        if !self.permits(cap) {
+            return None;
+        }
+        let (restricted, roots) = match cap {
+            Capability::FilesRead => (self.files_read_restricted, &self.allowed_read_paths),
+            Capability::FilesWrite => (self.files_write_restricted, &self.allowed_write_paths),
+            _ => return Some(PathBuf::from(raw_path)),
         };
-        roots.iter().any(|root| target.starts_with(root))
+        let p = Path::new(raw_path);
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir().ok()?.join(p)
+        };
+        let file_name = match abs.components().next_back()? {
+            Component::Normal(name) => name.to_os_string(),
+            _ => return None,
+        };
+        let parent = abs.parent()?;
+        let resolved_parent = resolve_target_path(parent)?;
+        let candidate = resolved_parent.join(file_name);
+        if !restricted || roots.iter().any(|root| candidate.starts_with(root)) {
+            Some(candidate)
+        } else {
+            None
+        }
     }
 }
 
-fn resolve_policy_root(p: &Path) -> PathBuf {
+fn resolve_policy_root(p: &Path, base_dir: Option<&Path>) -> PathBuf {
     let abs = if p.is_absolute() {
         p.to_path_buf()
+    } else if let Some(base) = base_dir.filter(|b| !b.as_os_str().is_empty()) {
+        base.join(p)
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(p)
     };
-    std::fs::canonicalize(&abs).unwrap_or_else(|_| normalize_lexical(&abs))
+    canonicalize_existing_prefix(&abs)
 }
 
+/// Canonicalizes the deepest existing prefix of `path` and re-appends any
+/// non-existent tail components so Windows 8.3 short names (e.g. `RUNNER~1`),
+/// casing, and extended-length prefixes (`\\?\`) match identically between
+/// policy roots and resolved target paths.
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        cur = parent;
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for seg in suffix.into_iter().rev() {
+                out.push(seg);
+            }
+            return normalize_lexical(&out);
+        }
+    }
+    normalize_lexical(path)
+}
+
+const MAX_SYMLINK_HOPS: usize = 16;
+
+/// Resolves `p` without blindly treating dangling symlinks as non-existent plain files.
+/// Any symlink component (including dangling tail symlinks) is recursively dereferenced
+/// up to `MAX_SYMLINK_HOPS` so escapes outside allowed roots are always caught.
 fn resolve_target_path(p: &Path) -> Option<PathBuf> {
-    let abs = if p.is_absolute() {
+    let start = if p.is_absolute() {
         p.to_path_buf()
     } else {
         std::env::current_dir().ok()?.join(p)
     };
-    // If file/dir exists, canonicalize follows symlinks so escapes are caught.
-    if let Ok(canon) = std::fs::canonicalize(&abs) {
-        return Some(canon);
+    resolve_with_symlinks(&start, 0)
+}
+
+fn resolve_with_symlinks(path: &Path, depth: usize) -> Option<PathBuf> {
+    if depth > MAX_SYMLINK_HOPS {
+        return None;
     }
-    // For new files (e.g. files.write), canonicalize the deepest existing ancestor.
-    let mut suffix = Vec::new();
-    let mut cur = abs.as_path();
-    while !cur.exists() {
-        suffix.push(cur.file_name()?.to_os_string());
-        cur = cur.parent()?;
+    let normalized = normalize_lexical(path);
+    let mut resolved = PathBuf::new();
+    let comps: Vec<_> = normalized.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        match comp {
+            Component::Prefix(p) => resolved.push(p.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(seg) => {
+                resolved.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+                    if meta.file_type().is_symlink() {
+                        let link_target = std::fs::read_link(&resolved).ok()?;
+                        let mut next = if link_target.is_absolute() {
+                            link_target
+                        } else {
+                            let parent = resolved.parent().unwrap_or_else(|| Path::new("/"));
+                            parent.join(link_target)
+                        };
+                        for rest in &comps[idx + 1..] {
+                            next.push(rest.as_os_str());
+                        }
+                        return resolve_with_symlinks(&next, depth + 1);
+                    }
+                }
+            }
+        }
     }
-    let mut base = std::fs::canonicalize(cur).ok()?;
-    for seg in suffix.into_iter().rev() {
-        base.push(seg);
-    }
-    Some(normalize_lexical(&base))
+    Some(canonicalize_existing_prefix(&resolved))
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -287,19 +412,33 @@ impl Manifest {
     }
 
     pub fn policy(&self) -> Result<CapabilityPolicy, String> {
+        self.policy_at(None)
+    }
+
+    pub fn policy_at(&self, base_dir: Option<&Path>) -> Result<CapabilityPolicy, String> {
         match &self.capabilities {
-            Some(caps) => CapabilityPolicy::from_allow_list(&caps.allow),
+            Some(caps) => CapabilityPolicy::from_allow_list_with_base(&caps.allow, base_dir),
             None => CapabilityPolicy::from_allow_list(&[]),
         }
     }
 
     pub fn dependency_policy(&self, pkg: &str) -> Result<Option<CapabilityPolicy>, String> {
+        self.dependency_policy_at(pkg, None)
+    }
+
+    pub fn dependency_policy_at(
+        &self,
+        pkg: &str,
+        base_dir: Option<&Path>,
+    ) -> Result<Option<CapabilityPolicy>, String> {
         let Some(spec) = self.dependencies.get(pkg) else {
             return Ok(None);
         };
         match spec {
             DependencySpec::Version(_) => Ok(Some(CapabilityPolicy::from_allow_list(&[])?)),
-            DependencySpec::Detailed(d) => Ok(Some(CapabilityPolicy::from_allow_list(&d.allow)?)),
+            DependencySpec::Detailed(d) => {
+                Ok(Some(CapabilityPolicy::from_allow_list_with_base(&d.allow, base_dir)?))
+            }
         }
     }
 

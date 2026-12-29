@@ -151,8 +151,14 @@ impl Diagnostic {
     }
 
     pub fn render(&self, source: &str) -> String {
-        let start_byte = self.span.start.min(source.len());
-        let end_byte = self.span.end.max(start_byte).min(source.len());
+        let mut start_byte = self.span.start.min(source.len());
+        while start_byte > 0 && !source.is_char_boundary(start_byte) {
+            start_byte -= 1;
+        }
+        let mut end_byte = self.span.end.max(start_byte).min(source.len());
+        while end_byte < source.len() && !source.is_char_boundary(end_byte) {
+            end_byte += 1;
+        }
         let start_char = source[..start_byte].chars().count();
         let end_char = source[..end_byte].chars().count();
         let total_chars = source.chars().count();
@@ -249,7 +255,12 @@ pub fn apply_fixes(source: &str, diagnostics: &[Diagnostic]) -> (String, usize) 
     let mut last_start = usize::MAX;
 
     for fix in fixes {
-        if fix.end <= last_start && fix.end <= result.len() && fix.start <= fix.end {
+        if fix.end <= last_start
+            && fix.end <= result.len()
+            && fix.start <= fix.end
+            && result.is_char_boundary(fix.start)
+            && result.is_char_boundary(fix.end)
+        {
             result.replace_range(fix.start..fix.end, &fix.replacement);
             last_start = fix.start;
             applied += 1;

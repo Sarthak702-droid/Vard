@@ -141,13 +141,16 @@ pub fn check_with_policy(
     }
 }
 
+type FieldList = Vec<(String, Ty)>;
+type ChoiceVariants = Vec<(String, FieldList)>;
+
 struct Checker {
     file: String,
     policy: CapabilityPolicy,
-    records: HashMap<String, Vec<(String, Ty)>>,
-    choices: HashMap<String, Vec<(String, Vec<(String, Ty)>)>>,
+    records: HashMap<String, FieldList>,
+    choices: HashMap<String, ChoiceVariants>,
     /// variant_name -> (choice_name, fields)
-    variants: HashMap<String, (String, Vec<(String, Ty)>)>,
+    variants: HashMap<String, (String, FieldList)>,
     functions: HashMap<String, FnSig>,
     scopes: Vec<HashMap<String, Binding>>,
     cap_stack: Vec<CapContext>,
@@ -350,14 +353,24 @@ impl Checker {
         // Verify `import` declarations against manifest capability policy bounds
         for item in &program.items {
             if let Item::Import { module, span } = item {
-                if module.contains("..") {
+                let has_drive_prefix = module.as_bytes().len() >= 2
+                    && module.as_bytes()[0].is_ascii_alphabetic()
+                    && module.as_bytes()[1] == b':';
+                let unsafe_import = module.is_empty()
+                    || module.contains("..")
+                    || module.starts_with('/')
+                    || module.starts_with('\\')
+                    || module.contains('\\')
+                    || module.contains('\0')
+                    || has_drive_prefix;
+                if unsafe_import {
                     self.diagnostics.push(Diagnostic::error(
                         "E0403",
                         format!("Suspicious import path '{module}'"),
                         &self.file,
                         *span,
-                        "Parent-directory traversal '..' is blocked in module imports.",
-                        "Import dependencies declared in vard.toml or local paths within the project.",
+                        "Absolute paths, drive prefixes, backslashes, and parent-directory traversal '..' are blocked in module imports.",
+                        "Import dependencies declared in vard.toml or relative local paths within the project.",
                     ));
                 }
             }
@@ -868,9 +881,24 @@ impl Checker {
     }
 
     fn check_path_policy(&mut self, cap: Capability, args: &[CallArg], span: Span) {
+        self.check_path_policy_inner(cap, args, span, false);
+    }
+
+    fn check_path_policy_inner(
+        &mut self,
+        cap: Capability,
+        args: &[CallArg],
+        span: Span,
+        is_delete: bool,
+    ) {
         if let Some(first) = args.first() {
             if let ExprKind::Text(p) = &first.value.kind {
-                if !self.policy.permits_path(cap, p) {
+                let allowed = if is_delete {
+                    self.policy.resolve_permitted_delete_path(cap, p).is_some()
+                } else {
+                    self.policy.permits_path(cap, p)
+                };
+                if !allowed {
                     self.diagnostics.push(Diagnostic::error(
                         "E0403",
                         format!("Path '{p}' denied by scoped '{}' policy", cap.as_str()),
@@ -1233,7 +1261,12 @@ impl Checker {
                                 span,
                                 &format!("Call to 'files.{field}'"),
                             );
-                            self.check_path_policy(Capability::FilesWrite, args, span);
+                            self.check_path_policy_inner(
+                                Capability::FilesWrite,
+                                args,
+                                span,
+                                field == "delete",
+                            );
                             return Ty::Unit;
                         }
                         ("env", "get") => {

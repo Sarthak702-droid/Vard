@@ -24,7 +24,7 @@ impl Lockfile {
     pub fn from_manifest(manifest: &Manifest) -> Self {
         let mut packages = BTreeMap::new();
         for (name, spec) in &manifest.dependencies {
-            let (version, allow, source) = match spec {
+            let (version, mut allow, source) = match spec {
                 DependencySpec::Version(v) => (v.clone(), Vec::new(), None),
                 DependencySpec::Detailed(d) => (
                     d.version.clone().unwrap_or_else(|| "0.1.0".to_string()),
@@ -32,7 +32,10 @@ impl Lockfile {
                     d.path.clone().or_else(|| d.git.clone()),
                 ),
             };
-            let canonical = format!("{name}@{version}|allow={}", allow.join(","));
+            allow.sort();
+            allow.dedup();
+            let src_key = source.as_deref().unwrap_or("");
+            let canonical = format!("{name}@{version}|source={src_key}|allow={}", allow.join(","));
             let digest = sha256_hex(canonical.as_bytes());
             packages.insert(
                 name.clone(),
@@ -99,15 +102,32 @@ impl Lockfile {
     pub fn verify_against(&self, manifest: &Manifest) -> Vec<String> {
         let expected = Self::from_manifest(manifest);
         let mut mismatches = Vec::new();
+        if self.version != expected.version {
+            mismatches.push(format!(
+                "Lockfile schema version mismatch: lock={} expected={}",
+                self.version, expected.version
+            ));
+        }
+        if self.vard_version != expected.vard_version {
+            mismatches.push(format!(
+                "vard_version drift: lock='{}' manifest='{}'",
+                self.vard_version, expected.vard_version
+            ));
+        }
         for (name, exp_pkg) in &expected.packages {
             match self.packages.get(name) {
                 None => mismatches.push(format!("Missing dependency '{name}' in vard.lock")),
                 Some(actual) if actual.sha256 != exp_pkg.sha256 => mismatches.push(format!(
                     "Checksum/capability drift for '{name}': lock={} manifest={}",
-                    &actual.sha256[..12],
-                    &exp_pkg.sha256[..12]
+                    short_hash(&actual.sha256),
+                    short_hash(&exp_pkg.sha256)
                 )),
                 _ => {}
+            }
+        }
+        for name in self.packages.keys() {
+            if !expected.packages.contains_key(name) {
+                mismatches.push(format!("Extra/stale dependency '{name}' in vard.lock"));
             }
         }
         mismatches
@@ -115,6 +135,10 @@ impl Lockfile {
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 implementation (zero external crate overhead).
+fn short_hash(s: &str) -> String {
+    s.chars().take(12).collect()
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -140,6 +164,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
+    // Keep chunks_exact for compatibility with Rust toolchains older than 1.88.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     for chunk in msg.chunks_exact(64) {
         let mut w = [0u32; 64];
         for i in 0..16 {
