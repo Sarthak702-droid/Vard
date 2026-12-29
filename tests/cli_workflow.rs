@@ -69,6 +69,11 @@ fn cli_new_check_run_test_build_workflow() {
 #[test]
 fn cli_check_json_and_fix() {
     let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("vard.toml"),
+        "[package]\nname = \"fix_demo\"\nversion = \"0.1.0\"\n[capabilities]\nallow = [\"files.read\"]\n",
+    )
+    .unwrap();
     let bad_file = tmp.path().join("needs_fix.vd");
     std::fs::write(
         &bad_file,
