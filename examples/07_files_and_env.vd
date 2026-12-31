@@ -17,10 +17,10 @@ fn main() needs env, files.read:
             terminal.print("Env error: {err.message}")
 
     file_task = cell allow [files.read], timeout 1s:
-        inspect_manifest("llms.txt")
+        inspect_manifest("vard.toml")
 
     when file_task:
         Ok(exists):
-            terminal.print("llms.txt present: {exists}")
+            terminal.print("vard.toml present: {exists}")
         Broken(err):
             terminal.print("File error: {err.message}")
