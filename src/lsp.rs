@@ -1194,8 +1194,16 @@ mod tests {
         assert!(file_uri_to_path("file://evil.com/etc/passwd").is_none());
         assert!(file_uri_to_path("file:///tmp/bad%00.vd").is_none());
         assert!(file_uri_to_path("untitled:Untitled-1").is_none());
-        assert!(file_uri_to_path("file:///tmp/ok.vd?a=1#b").is_some());
-        assert!(file_uri_to_path("file://localhost/tmp/ok.vd").is_some());
+        #[cfg(windows)]
+        {
+            assert!(file_uri_to_path("file:///C:/tmp/ok.vd?a=1#b").is_some());
+            assert!(file_uri_to_path("file://localhost/C:/tmp/ok.vd").is_some());
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(file_uri_to_path("file:///tmp/ok.vd?a=1#b").is_some());
+            assert!(file_uri_to_path("file://localhost/tmp/ok.vd").is_some());
+        }
     }
 
     #[test]
