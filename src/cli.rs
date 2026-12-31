@@ -293,6 +293,36 @@ fn compile_file_with_options(
                 }
             }
         }
+        let has_local_import = unit.program.items.iter().any(|item| {
+            matches!(
+                item,
+                crate::ast::Item::Import { module, .. }
+                    if (module.ends_with(".vd") || module.contains('/'))
+                        && !module.contains('\\')
+            )
+        });
+        if has_local_import
+            && !unit
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E0403" || d.code == "E0402")
+        {
+            if let Some(root_dir) = manifest_path.parent() {
+                if let Err(err) =
+                    crate::module_loader::resolve_module_graph(path, root_dir, Some(manifest))
+                {
+                    unit.diagnostics.push(Diagnostic::error(
+                        "E0402",
+                        format!("Module graph resolution failed: {err}"),
+                        &unit.file,
+                        Span::empty(),
+                        err,
+                        "Ensure imported local .vd modules exist inside the project root and satisfy manifest capability scopes.",
+                    ));
+                    unit.vir = None;
+                }
+            }
+        }
     }
     Ok(unit)
 }
@@ -916,17 +946,27 @@ fn cmd_upgrade() -> i32 {
     let current = env!("CARGO_PKG_VERSION");
     println!("Current version: vard v{current}");
     let url = "https://api.github.com/repos/Sarthak702-droid/Vard/releases/latest";
-    match ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-        .get(url)
-        .set("User-Agent", "vard-cli")
-        .call()
-    {
+    let config = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(5)))
+        .build();
+    let agent: ureq::Agent = config.into();
+    match agent.get(url).header("User-Agent", "vard-cli").call() {
+        Ok(resp) if resp.status().as_u16() == 404 => {
+            println!("No published GitHub release available yet (HTTP 404; running from source v{current}).");
+            0
+        }
+        Ok(resp) if !resp.status().is_success() => {
+            let code = resp.status().as_u16();
+            let reason = resp.status().canonical_reason().unwrap_or("error");
+            eprintln!("error: GitHub API returned HTTP {code} ({reason}).");
+            1
+        }
         Ok(resp) => {
             let mut buf = Vec::new();
             let read_res = resp
+                .into_body()
                 .into_reader()
                 .take((MAX_UPGRADE_METADATA_BYTES + 1) as u64)
                 .read_to_end(&mut buf);
@@ -978,19 +1018,16 @@ fn cmd_upgrade() -> i32 {
             }
             0
         }
-        Err(ureq::Error::Status(404, _)) => {
+        Err(ureq::Error::StatusCode(404)) => {
             println!("No published GitHub release available yet (HTTP 404; running from source v{current}).");
             0
         }
-        Err(ureq::Error::Status(code, resp)) => {
-            eprintln!(
-                "error: GitHub API returned HTTP {code} ({}).",
-                resp.status_text()
-            );
+        Err(ureq::Error::StatusCode(code)) => {
+            eprintln!("error: GitHub API returned HTTP {code}.");
             1
         }
-        Err(ureq::Error::Transport(t)) => {
-            eprintln!("error: Failed to check for updates (network/TLS error): {t}");
+        Err(e) => {
+            eprintln!("error: Failed to check for updates (network/TLS error): {e}");
             1
         }
     }

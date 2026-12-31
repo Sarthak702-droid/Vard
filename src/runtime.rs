@@ -771,32 +771,82 @@ impl Vm {
 
     fn check_path_capability(&self, cap: Capability, path: &str) -> Result<std::path::PathBuf, RuntimeError> {
         self.check_capability(cap, None)?;
-        self.policy
-            .resolve_permitted_path(cap, path)
-            .ok_or_else(|| {
-                RuntimeError::err(
-                    "path_denied",
-                    format!(
-                        "Path '{path}' denied by scoped '{}' policy in vard.toml",
-                        cap.as_str()
-                    ),
-                )
-            })
+        let (interface, operation) = match cap {
+            Capability::FilesRead => ("vard:runtime/files-read", "read"),
+            Capability::FilesWrite => ("vard:runtime/files-write", "write"),
+            _ => {
+                return Err(RuntimeError::err(
+                    "capability_denied",
+                    format!("Unsupported path capability '{}'", cap.as_str()),
+                ));
+            }
+        };
+        let req = crate::wasi_bridge::WitImportRequest {
+            module_name: "runtime".to_string(),
+            interface: interface.to_string(),
+            operation: operation.to_string(),
+            target_url: None,
+            target_path: Some(path.to_string()),
+        };
+        match crate::wasi_bridge::arbitrate_wit_import(&req, &self.policy) {
+            crate::wasi_bridge::ArbiterDecision::AllowResolved { resolved_path } => {
+                Ok(resolved_path)
+            }
+            crate::wasi_bridge::ArbiterDecision::Allow => self
+                .policy
+                .resolve_permitted_path(cap, path)
+                .ok_or_else(|| {
+                    RuntimeError::err(
+                        "path_denied",
+                        format!(
+                            "Path '{path}' denied by scoped '{}' policy in vard.toml",
+                            cap.as_str()
+                        ),
+                    )
+                }),
+            crate::wasi_bridge::ArbiterDecision::Deny { reason, .. } => Err(RuntimeError::err(
+                "path_denied",
+                format!(
+                    "Path '{path}' denied by scoped '{}' policy in vard.toml ({reason})",
+                    cap.as_str()
+                ),
+            )),
+        }
     }
 
     fn check_delete_path_capability(&self, cap: Capability, path: &str) -> Result<std::path::PathBuf, RuntimeError> {
         self.check_capability(cap, None)?;
-        self.policy
-            .resolve_permitted_delete_path(cap, path)
-            .ok_or_else(|| {
-                RuntimeError::err(
-                    "path_denied",
-                    format!(
-                        "Path '{path}' denied by scoped '{}' policy in vard.toml",
-                        cap.as_str()
-                    ),
-                )
-            })
+        let req = crate::wasi_bridge::WitImportRequest {
+            module_name: "runtime".to_string(),
+            interface: "vard:runtime/files-write".to_string(),
+            operation: "delete".to_string(),
+            target_url: None,
+            target_path: Some(path.to_string()),
+        };
+        match crate::wasi_bridge::arbitrate_wit_import(&req, &self.policy) {
+            crate::wasi_bridge::ArbiterDecision::AllowResolved { resolved_path } => {
+                Ok(resolved_path)
+            }
+            crate::wasi_bridge::ArbiterDecision::Allow => self
+                .policy
+                .resolve_permitted_delete_path(cap, path)
+                .ok_or_else(|| {
+                    RuntimeError::err(
+                        "path_denied",
+                        format!(
+                            "Path '{path}' denied by scoped '{}' policy in vard.toml",
+                            cap.as_str()
+                        ),
+                    )
+                }),
+            crate::wasi_bridge::ArbiterDecision::Deny { reason, .. } => Err(RuntimeError::err(
+                "path_denied",
+                format!(
+                    "Path '{path}' denied by scoped '{}' policy in vard.toml ({reason})",
+                    cap.as_str()
+                ),
+            )),
+        }
     }
 
     fn snapshot_env(&self) -> HashMap<String, VarEntry> {
@@ -2113,11 +2163,6 @@ impl Vm {
             policy: self.policy.clone(),
             denied_reason: denied_reason.clone(),
         };
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .resolver(resolver)
-            .build();
-
         for _hop in 0..=MAX_REDIRECTS {
             self.tick()?;
             self.check_capability(Capability::Net, Some(&current_url))?;
@@ -2144,9 +2189,52 @@ impl Vm {
                 *reason = None;
             }
 
-            let req = match method.as_str() {
-                "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "PATCH" => {
-                    agent.request(&method, &current_url).timeout(timeout)
+            let config = ureq::Agent::config_builder()
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_global(Some(timeout))
+                .build();
+            let agent = ureq::Agent::with_parts(
+                config,
+                ureq::unversioned::transport::DefaultConnector::default(),
+                resolver.clone(),
+            );
+
+            let resp = match method.as_str() {
+                "GET" => agent.get(&current_url).call(),
+                "HEAD" => agent.head(&current_url).call(),
+                "POST" => agent
+                    .post(&current_url)
+                    .header("Content-Type", "application/json")
+                    .send(body_opt.as_deref().unwrap_or("")),
+                "PUT" => {
+                    let req = agent.put(&current_url);
+                    if let Some(b) = body_opt.as_deref() {
+                        req.header("Content-Type", "application/json").send(b)
+                    } else {
+                        req.send_empty()
+                    }
+                }
+                "PATCH" => {
+                    let req = agent.patch(&current_url);
+                    if let Some(b) = body_opt.as_deref() {
+                        req.header("Content-Type", "application/json").send(b)
+                    } else {
+                        req.send_empty()
+                    }
+                }
+                "DELETE" => {
+                    if let Some(b) = body_opt.as_deref() {
+                        let req = ureq::http::Request::builder()
+                            .method("DELETE")
+                            .uri(&current_url)
+                            .header("Content-Type", "application/json")
+                            .body(b)
+                            .map_err(|e| RuntimeError::err("network_error", e.to_string()))?;
+                        agent.run(req)
+                    } else {
+                        agent.delete(&current_url).call()
+                    }
                 }
                 other => {
                     return Err(RuntimeError::err(
@@ -2156,23 +2244,8 @@ impl Vm {
                 }
             };
 
-            let resp = match method.as_str() {
-                "POST" => req
-                    .set("Content-Type", "application/json")
-                    .send_string(body_opt.as_deref().unwrap_or("")),
-                "PUT" | "PATCH" | "DELETE" => {
-                    if let Some(b) = body_opt.as_deref() {
-                        req.set("Content-Type", "application/json").send_string(b)
-                    } else {
-                        req.call()
-                    }
-                }
-                _ => req.call(),
-            };
-
             let r = match resp {
                 Ok(r) => r,
-                Err(ureq::Error::Status(_, r)) => r,
                 Err(e) => {
                     if let Ok(mut reason) = denied_reason.lock() {
                         if let Some(msg) = reason.take() {
@@ -2183,9 +2256,9 @@ impl Vm {
                 }
             };
 
-            let status = r.status() as i64;
+            let status = r.status().as_u16() as i64;
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                if let Some(loc) = r.header("Location") {
+                if let Some(loc) = r.headers().get("Location").and_then(|v| v.to_str().ok()) {
                     let next = resolve_redirect_url(&current_url, loc)?;
                     let next_parsed = parse_http_url(&next)
                         .map_err(|e| RuntimeError::err("host_denied", e))?;
@@ -3440,6 +3513,7 @@ fn extract_host_from_netloc(netloc: &str) -> Option<String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
 struct PolicyResolver {
     policy: Arc<CapabilityPolicy>,
     denied_reason: Arc<Mutex<Option<String>>>,
@@ -3447,34 +3521,39 @@ struct PolicyResolver {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PolicyResolver {
-    fn deny(&self, msg: String) -> std::io::Error {
+    fn deny(&self, msg: String) -> ureq::Error {
         if let Ok(mut slot) = self.denied_reason.lock() {
             *slot = Some(msg.clone());
         }
-        std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
+        ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl ureq::Resolver for PolicyResolver {
-    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
-        let host = extract_host_from_netloc(netloc)
-            .ok_or_else(|| self.deny(format!("Invalid network authority '{netloc}'")))?;
+impl ureq::unversioned::resolver::Resolver for PolicyResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let authority = uri
+            .authority()
+            .ok_or_else(|| self.deny(format!("Invalid network URI '{uri}'")))?;
+        let host = extract_host_from_netloc(authority.as_str())
+            .ok_or_else(|| self.deny(format!("Invalid network authority '{authority}'")))?;
         if !self.policy.permits_host(&host) {
             return Err(self.deny(format!(
                 "Network host '{host}' denied by vard.toml policy"
             )));
         }
-        let addrs: Vec<std::net::SocketAddr> =
-            std::net::ToSocketAddrs::to_socket_addrs(netloc)?.collect();
+        let addrs = ureq::unversioned::resolver::DefaultResolver::default()
+            .resolve(uri, config, timeout)?;
         if addrs.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("DNS resolution returned no addresses for '{host}'"),
-            ));
+            return Err(ureq::Error::HostNotFound);
         }
         if self.policy.is_net_host_restricted() && !self.policy.allows_explicit_local_host(&host) {
-            for addr in &addrs {
+            for addr in addrs.iter() {
                 if is_restricted_ip(addr.ip()) {
                     return Err(self.deny(format!(
                         "Network host '{host}' resolved to restricted IP '{}'",
@@ -3488,9 +3567,12 @@ impl ureq::Resolver for PolicyResolver {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read_bounded_body(resp: ureq::Response, max_bytes: usize) -> Result<String, RuntimeError> {
+fn read_bounded_body(
+    resp: ureq::http::Response<ureq::Body>,
+    max_bytes: usize,
+) -> Result<String, RuntimeError> {
     let mut buf = Vec::new();
-    let mut limited = resp.into_reader().take((max_bytes as u64) + 1);
+    let mut limited = resp.into_body().into_reader().take((max_bytes as u64) + 1);
     limited
         .read_to_end(&mut buf)
         .map_err(|e| RuntimeError::err("network_error", e.to_string()))?;
