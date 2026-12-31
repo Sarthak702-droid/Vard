@@ -154,7 +154,11 @@ def main() -> int:
     parser.add_argument("--out-dir", required=True, type=pathlib.Path, help="Output directory")
     args = parser.parse_args()
 
-    version = args.version.lstrip("v")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", args.repo):
+        print(f"error: invalid GitHub repository slug '{args.repo}'", file=sys.stderr)
+        return 1
+
+    version = args.version.removeprefix("v")
     if not re.fullmatch(r"\d+\.\d+\.\d+([+-][0-9A-Za-z.-]+)?", version):
         print(f"error: invalid semantic version '{args.version}'", file=sys.stderr)
         return 1

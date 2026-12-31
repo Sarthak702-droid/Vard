@@ -2,6 +2,8 @@ use crate::ast::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+const MAX_TYPE_DEPTH: usize = 128;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VirProgram {
     pub records: Vec<VirRecord>,
@@ -63,11 +65,21 @@ pub struct VirParam {
 }
 
 pub fn format_type_expr(ty: &TypeExpr) -> String {
+    format_type_expr_depth(ty, 0)
+}
+
+fn format_type_expr_depth(ty: &TypeExpr, depth: usize) -> String {
+    if depth >= MAX_TYPE_DEPTH {
+        return "...".to_string();
+    }
     match ty {
         TypeExpr::Named(name) => name.clone(),
-        TypeExpr::Optional(inner) => format!("{}?", format_type_expr(inner)),
+        TypeExpr::Optional(inner) => format!("{}?", format_type_expr_depth(inner, depth + 1)),
         TypeExpr::Generic(name, args) => {
-            let inner: Vec<String> = args.iter().map(format_type_expr).collect();
+            let inner: Vec<String> = args
+                .iter()
+                .map(|a| format_type_expr_depth(a, depth + 1))
+                .collect();
             format!("{name}[{}]", inner.join(", "))
         }
         TypeExpr::Unit => "Unit".to_string(),
@@ -171,6 +183,49 @@ pub struct VirWhenArm {
     pub body: Vec<VirStmt>,
 }
 
+fn contains_binding(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| {
+        matches!(
+            s.kind,
+            StmtKind::Let { .. }
+                | StmtKind::Assign {
+                    target: AssignTarget::Var(_),
+                    op: AssignOp::Assign,
+                    ..
+                }
+        )
+    })
+}
+
+fn block_terminates(stmts: &[VirStmt]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            VirStmt::Return(_) | VirStmt::Break | VirStmt::Continue => return true,
+            VirStmt::If {
+                cond,
+                then_body,
+                elifs,
+                else_body,
+            } => {
+                if matches!(cond, VirExpr::Bool(true)) {
+                    if block_terminates(then_body) {
+                        return true;
+                    }
+                } else if let Some(eb) = else_body {
+                    if block_terminates(then_body)
+                        && elifs.iter().all(|(_, b)| block_terminates(b))
+                        && block_terminates(eb)
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn lower(program: &Program) -> VirProgram {
     let mut ctx = Lowerer {
         stats: VirStats::default(),
@@ -181,10 +236,15 @@ pub fn lower(program: &Program) -> VirProgram {
     let mut functions = Vec::new();
     let mut imports = Vec::new();
     let mut raw_top = Vec::new();
+    let mut seen_types = BTreeSet::new();
+    let mut seen_fns = BTreeSet::new();
 
     for item in &program.items {
         match item {
             Item::RecordDecl(r) => {
+                if !seen_types.insert(r.name.clone()) {
+                    continue;
+                }
                 let mut optional_fields = BTreeSet::new();
                 let mut field_types = BTreeMap::new();
                 let fields = r
@@ -206,6 +266,9 @@ pub fn lower(program: &Program) -> VirProgram {
                 });
             }
             Item::ChoiceDecl(c) => {
+                if !seen_types.insert(c.name.clone()) {
+                    continue;
+                }
                 let variants = c
                     .variants
                     .iter()
@@ -225,6 +288,9 @@ pub fn lower(program: &Program) -> VirProgram {
                 });
             }
             Item::FnDecl(f) => {
+                if !seen_fns.insert(f.name.clone()) {
+                    continue;
+                }
                 let effect_boundary: BTreeSet<Capability> =
                     f.needs.iter().map(|c| c.cap).collect();
                 if !effect_boundary.is_empty() {
@@ -271,6 +337,27 @@ struct Lowerer {
 }
 
 impl Lowerer {
+    fn emit_unconditional_branch(
+        &mut self,
+        branch: &[Stmt],
+        out: &mut Vec<VirStmt>,
+    ) -> bool {
+        let mut lowered = self.lower_block(branch);
+        let term = block_terminates(&lowered);
+        if contains_binding(branch) {
+            // Keep child scope intact when branch binds/shadows variables.
+            out.push(VirStmt::If {
+                cond: VirExpr::Bool(true),
+                then_body: lowered,
+                elifs: Vec::new(),
+                else_body: None,
+            });
+        } else {
+            out.append(&mut lowered);
+        }
+        term
+    }
+
     fn lower_block(&mut self, stmts: &[Stmt]) -> Vec<VirStmt> {
         let mut out = Vec::new();
         let mut terminated = false;
@@ -290,40 +377,99 @@ impl Lowerer {
                     let c = self.lower_expr(cond);
                     // Dead-branch pruning for constant conditions
                     if let VirExpr::Bool(true) = c {
-                        self.stats.dead_stmts_pruned += elifs.len() + usize::from(else_body.is_some());
-                        let mut tb = self.lower_block(then_body);
-                        out.append(&mut tb);
+                        self.stats.dead_stmts_pruned +=
+                            elifs.len() + usize::from(else_body.is_some());
+                        if self.emit_unconditional_branch(then_body, &mut out) {
+                            terminated = true;
+                        }
                         continue;
                     }
                     if let VirExpr::Bool(false) = c {
                         self.stats.dead_stmts_pruned += 1;
-                        let mut remaining: Vec<(VirExpr, Vec<VirStmt>)> = elifs
-                            .iter()
-                            .map(|(ec, eb)| (self.lower_expr(ec), self.lower_block(eb)))
-                            .collect();
-                        if let Some((first_c, first_b)) = remaining.first().cloned() {
-                            remaining.remove(0);
-                            out.push(VirStmt::If {
-                                cond: first_c,
-                                then_body: first_b,
-                                elifs: remaining,
-                                else_body: else_body.as_ref().map(|b| self.lower_block(b)),
-                            });
-                        } else if let Some(eb) = else_body {
-                            let mut lowered = self.lower_block(eb);
-                            out.append(&mut lowered);
+                        let mut first_live: Option<(VirExpr, Vec<VirStmt>)> = None;
+                        let mut remaining_elifs: Vec<(VirExpr, Vec<VirStmt>)> = Vec::new();
+                        let mut effective_else: Option<Vec<VirStmt>> = None;
+                        let mut handled_unconditionally = false;
+
+                        for (idx, (ec, eb)) in elifs.iter().enumerate() {
+                            let lowered_ec = self.lower_expr(ec);
+                            if let VirExpr::Bool(false) = lowered_ec {
+                                self.stats.dead_stmts_pruned += 1;
+                                continue;
+                            }
+                            if let VirExpr::Bool(true) = lowered_ec {
+                                self.stats.dead_stmts_pruned +=
+                                    (elifs.len() - idx - 1) + usize::from(else_body.is_some());
+                                if first_live.is_none() {
+                                    if self.emit_unconditional_branch(eb, &mut out) {
+                                        terminated = true;
+                                    }
+                                    handled_unconditionally = true;
+                                } else {
+                                    effective_else = Some(self.lower_block(eb));
+                                }
+                                break;
+                            }
+                            let lowered_eb = self.lower_block(eb);
+                            if first_live.is_none() {
+                                first_live = Some((lowered_ec, lowered_eb));
+                            } else {
+                                remaining_elifs.push((lowered_ec, lowered_eb));
+                            }
+                        }
+
+                        if !handled_unconditionally {
+                            if let Some((first_c, first_b)) = first_live {
+                                let final_else = effective_else
+                                    .or_else(|| else_body.as_ref().map(|b| self.lower_block(b)));
+                                let if_stmt = VirStmt::If {
+                                    cond: first_c,
+                                    then_body: first_b,
+                                    elifs: remaining_elifs,
+                                    else_body: final_else,
+                                };
+                                if block_terminates(std::slice::from_ref(&if_stmt)) {
+                                    terminated = true;
+                                }
+                                out.push(if_stmt);
+                            } else if let Some(eb) = else_body {
+                                if self.emit_unconditional_branch(eb, &mut out) {
+                                    terminated = true;
+                                }
+                            }
                         }
                         continue;
                     }
-                    out.push(VirStmt::If {
+
+                    let lowered_then = self.lower_block(then_body);
+                    let mut lowered_elifs: Vec<(VirExpr, Vec<VirStmt>)> = Vec::new();
+                    let mut effective_else: Option<Vec<VirStmt>> = None;
+                    for (idx, (ec, eb)) in elifs.iter().enumerate() {
+                        let lowered_ec = self.lower_expr(ec);
+                        if let VirExpr::Bool(false) = lowered_ec {
+                            self.stats.dead_stmts_pruned += 1;
+                            continue;
+                        }
+                        if let VirExpr::Bool(true) = lowered_ec {
+                            self.stats.dead_stmts_pruned +=
+                                (elifs.len() - idx - 1) + usize::from(else_body.is_some());
+                            effective_else = Some(self.lower_block(eb));
+                            break;
+                        }
+                        lowered_elifs.push((lowered_ec, self.lower_block(eb)));
+                    }
+                    let final_else = effective_else
+                        .or_else(|| else_body.as_ref().map(|b| self.lower_block(b)));
+                    let if_stmt = VirStmt::If {
                         cond: c,
-                        then_body: self.lower_block(then_body),
-                        elifs: elifs
-                            .iter()
-                            .map(|(ec, eb)| (self.lower_expr(ec), self.lower_block(eb)))
-                            .collect(),
-                        else_body: else_body.as_ref().map(|b| self.lower_block(b)),
-                    });
+                        then_body: lowered_then,
+                        elifs: lowered_elifs,
+                        else_body: final_else,
+                    };
+                    if block_terminates(std::slice::from_ref(&if_stmt)) {
+                        terminated = true;
+                    }
+                    out.push(if_stmt);
                 }
                 StmtKind::Return(val) => {
                     out.push(VirStmt::Return(val.as_ref().map(|v| self.lower_expr(v))));
@@ -451,7 +597,7 @@ impl Lowerer {
                             }
                         }
                     }
-                    (UnaryOp::Neg, VirExpr::Float(f)) => {
+                    (UnaryOp::Neg, VirExpr::Float(f)) if (-f).is_finite() => {
                         self.stats.constants_folded += 1;
                         VirExpr::Float(-f)
                     }
@@ -529,15 +675,31 @@ fn fold_binary(op: BinaryOp, left: &VirExpr, right: &VirExpr) -> Option<VirExpr>
         (BinaryOp::Add, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Int(a.checked_add(*b)?)),
         (BinaryOp::Sub, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Int(a.checked_sub(*b)?)),
         (BinaryOp::Mul, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Int(a.checked_mul(*b)?)),
-        (BinaryOp::Div, VirExpr::Int(a), VirExpr::Int(b)) if *b != 0 => Some(VirExpr::Int(a.checked_div(*b)?)),
-        (BinaryOp::Mod, VirExpr::Int(a), VirExpr::Int(b)) if *b != 0 => Some(VirExpr::Int(a.checked_rem(*b)?)),
-        (BinaryOp::Add, VirExpr::Float(a), VirExpr::Float(b)) => Some(VirExpr::Float(a + b)),
-        (BinaryOp::Sub, VirExpr::Float(a), VirExpr::Float(b)) => Some(VirExpr::Float(a - b)),
-        (BinaryOp::Mul, VirExpr::Float(a), VirExpr::Float(b)) => Some(VirExpr::Float(a * b)),
-        (BinaryOp::Div, VirExpr::Float(a), VirExpr::Float(b)) if *b != 0.0 => {
-            Some(VirExpr::Float(a / b))
+        (BinaryOp::Div, VirExpr::Int(a), VirExpr::Int(b)) if *b != 0 => {
+            Some(VirExpr::Int(a.checked_div(*b)?))
         }
-        (BinaryOp::Add, VirExpr::Text(a), VirExpr::Text(b)) => Some(VirExpr::Text(format!("{a}{b}"))),
+        (BinaryOp::Mod, VirExpr::Int(a), VirExpr::Int(b)) if *b != 0 => {
+            Some(VirExpr::Int(a.checked_rem(*b)?))
+        }
+        (BinaryOp::Add, VirExpr::Float(a), VirExpr::Float(b)) => {
+            let v = a + b;
+            v.is_finite().then_some(VirExpr::Float(v))
+        }
+        (BinaryOp::Sub, VirExpr::Float(a), VirExpr::Float(b)) => {
+            let v = a - b;
+            v.is_finite().then_some(VirExpr::Float(v))
+        }
+        (BinaryOp::Mul, VirExpr::Float(a), VirExpr::Float(b)) => {
+            let v = a * b;
+            v.is_finite().then_some(VirExpr::Float(v))
+        }
+        (BinaryOp::Div, VirExpr::Float(a), VirExpr::Float(b)) if *b != 0.0 => {
+            let v = a / b;
+            v.is_finite().then_some(VirExpr::Float(v))
+        }
+        (BinaryOp::Add, VirExpr::Text(a), VirExpr::Text(b)) => {
+            Some(VirExpr::Text(format!("{a}{b}")))
+        }
         (BinaryOp::And, VirExpr::Bool(a), VirExpr::Bool(b)) => Some(VirExpr::Bool(*a && *b)),
         (BinaryOp::Or, VirExpr::Bool(a), VirExpr::Bool(b)) => Some(VirExpr::Bool(*a || *b)),
         (BinaryOp::Eq, VirExpr::Int(a), VirExpr::Int(b)) => Some(VirExpr::Bool(a == b)),

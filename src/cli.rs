@@ -1,6 +1,6 @@
 use crate::build_emit;
 use crate::checker;
-use crate::diagnostics::{self, apply_fixes, Diagnostic};
+use crate::diagnostics::{self, apply_fixes, Diagnostic, Span};
 use crate::formatter;
 use crate::lexer;
 use crate::manifest::{CapabilityPolicy, Manifest};
@@ -9,7 +9,11 @@ use crate::runtime;
 use crate::scaffold;
 use crate::vir;
 use clap::{Parser, Subcommand, ValueEnum};
+use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -115,6 +119,9 @@ pub enum Command {
         /// Unsafe opt-in: allow all capabilities when building a standalone file without vard.toml
         #[arg(long)]
         allow_all: bool,
+        /// Unsafe opt-in: allow emitting --target rust preview when capability/isolation features are not enforced
+        #[arg(long)]
+        unsafe_preview: bool,
     },
     /// Start the Vard Language Server Protocol endpoint (Phase 3 preview)
     Lsp,
@@ -137,21 +144,71 @@ pub struct CompiledUnit {
     pub policy: CapabilityPolicy,
 }
 
+fn read_source_bounded(path: &Path) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed to inspect '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refusing to read symlink '{}'.", path.display()));
+    }
+    if !meta.is_file() {
+        return Err(format!("Path '{}' is not a regular file.", path.display()));
+    }
+    if meta.len() > MAX_SOURCE_BYTES as u64 {
+        return Err(format!(
+            "File '{}' exceeds maximum allowed size of {} bytes.",
+            path.display(),
+            MAX_SOURCE_BYTES
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to open '{}': {e}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take((MAX_SOURCE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    if buf.len() > MAX_SOURCE_BYTES {
+        return Err(format!(
+            "File '{}' exceeds maximum allowed size of {} bytes.",
+            path.display(),
+            MAX_SOURCE_BYTES
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| format!("File '{}' is not valid UTF-8: {e}", path.display()))
+}
+
+fn emit_cli_error(json: bool, file: &str, code: &str, message: &str) {
+    if json {
+        let diag = Diagnostic::error(
+            code,
+            message,
+            file,
+            Span::empty(),
+            message,
+            "Verify the file path, manifest, permissions, and size limits.",
+        );
+        println!("{}", diag.to_json_line(""));
+    } else {
+        eprintln!("error: {message}");
+    }
+}
+
 fn verify_lockfile_diagnostics(manifest_path: &Path, manifest: &Manifest) -> Vec<Diagnostic> {
     let lock_path = manifest_path.with_file_name("vard.lock");
     if !lock_path.is_file() {
         return Vec::new();
     }
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
     match crate::lockfile::Lockfile::load(&lock_path) {
         Ok(lock) => lock
-            .verify_against(manifest)
+            .verify_against_at(manifest, manifest_dir)
             .into_iter()
             .map(|drift| {
                 Diagnostic::error(
                     "E0501",
                     "Lockfile capability drift detected",
                     lock_path.display().to_string(),
-                    crate::diagnostics::Span::empty(),
+                    Span::empty(),
                     drift,
                     "Re-run `vard add` to regenerate vard.lock after reviewing capability changes.",
                 )
@@ -161,7 +218,7 @@ fn verify_lockfile_diagnostics(manifest_path: &Path, manifest: &Manifest) -> Vec
             "E0501",
             "Lockfile capability drift detected",
             lock_path.display().to_string(),
-            crate::diagnostics::Span::empty(),
+            Span::empty(),
             e,
             "Fix or regenerate vard.lock before running or building.",
         )],
@@ -169,16 +226,16 @@ fn verify_lockfile_diagnostics(manifest_path: &Path, manifest: &Manifest) -> Vec
 }
 
 pub fn compile_file(path: &Path) -> Result<CompiledUnit, String> {
-    compile_file_with_options(path, false, true)
+    compile_file_with_options(path, false, true, None)
 }
 
 fn compile_file_with_options(
     path: &Path,
     allow_all_without_manifest: bool,
     check_lockfile: bool,
+    seen_manifests: Option<&mut BTreeSet<PathBuf>>,
 ) -> Result<CompiledUnit, String> {
-    let source = std::fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    let source = read_source_bounded(path)?;
     let file = path.display().to_string();
 
     let found_manifest = Manifest::find_upward(path)?;
@@ -191,10 +248,15 @@ fn compile_file_with_options(
     let mut unit = compile_source(&source, &file, &policy);
     if let Some((manifest_path, manifest)) = &found_manifest {
         if check_lockfile {
-            let lock_diags = verify_lockfile_diagnostics(manifest_path, manifest);
-            if !lock_diags.is_empty() {
-                unit.diagnostics.extend(lock_diags);
-                unit.vir = None;
+            let key = std::fs::canonicalize(manifest_path)
+                .unwrap_or_else(|_| manifest_path.clone());
+            let should_verify = seen_manifests.map_or(true, |set| set.insert(key));
+            if should_verify {
+                let lock_diags = verify_lockfile_diagnostics(manifest_path, manifest);
+                if !lock_diags.is_empty() {
+                    unit.diagnostics.extend(lock_diags);
+                    unit.vir = None;
+                }
             }
         }
         for item in &unit.program.items {
@@ -202,17 +264,32 @@ fn compile_file_with_options(
                 if !module.contains('/')
                     && !module.contains('\\')
                     && !module.ends_with(".vd")
-                    && manifest.dependency_policy(module)?.is_none()
                 {
-                    unit.diagnostics.push(Diagnostic::error(
-                        "E0402",
-                        format!("Undeclared dependency import '{module}'"),
-                        &unit.file,
-                        *span,
-                        format!("Module '{module}' is not declared under [dependencies] in vard.toml."),
-                        format!("Add `{module} = {{ version = \"0.1.0\", allow = [] }}` via `vard add {module}`."),
-                    ));
-                    unit.vir = None;
+                    match manifest.dependency_policy_at(module, manifest_path.parent()) {
+                        Ok(None) => {
+                            unit.diagnostics.push(Diagnostic::error(
+                                "E0402",
+                                format!("Undeclared dependency import '{module}'"),
+                                &unit.file,
+                                *span,
+                                format!("Module '{module}' is not declared under [dependencies] in vard.toml."),
+                                format!("Add `{module} = {{ version = \"0.1.0\", allow = [] }}` via `vard add {module}`."),
+                            ));
+                            unit.vir = None;
+                        }
+                        Err(e) => {
+                            unit.diagnostics.push(Diagnostic::error(
+                                "E0402",
+                                format!("Invalid dependency policy for '{module}'"),
+                                &unit.file,
+                                *span,
+                                e,
+                                "Fix the dependency's `allow` list in vard.toml.",
+                            ));
+                            unit.vir = None;
+                        }
+                        Ok(Some(_)) => {}
+                    }
                 }
             }
         }
@@ -286,14 +363,20 @@ pub fn execute(cli: Cli) -> i32 {
                 }
             }
         }
-        Command::Build { file, out, target, allow_all } => cmd_build(&file, out.as_deref(), target, allow_all),
+        Command::Build {
+            file,
+            out,
+            target,
+            allow_all,
+            unsafe_preview,
+        } => cmd_build(&file, out.as_deref(), target, allow_all, unsafe_preview),
         Command::Lsp => crate::lsp::run_stdio_server(),
         Command::Upgrade => cmd_upgrade(),
     }
 }
 
 fn cmd_run(file: &Path, allow_all: bool) -> i32 {
-    let unit = match compile_file_with_options(file, allow_all, true) {
+    let unit = match compile_file_with_options(file, allow_all, true, None) {
         Ok(u) => u,
         Err(e) => {
             eprintln!("error: {e}");
@@ -322,6 +405,25 @@ fn cmd_run(file: &Path, allow_all: bool) -> i32 {
     }
 }
 
+fn emit_json_batch(
+    values: Vec<serde_json::Value>,
+    multi_file: bool,
+    label: &str,
+) -> Result<(), String> {
+    if multi_file {
+        let rendered = serde_json::to_string_pretty(&values)
+            .map_err(|e| format!("Failed to serialize {label}: {e}"))?;
+        println!("{rendered}");
+    } else {
+        for v in values {
+            let rendered = serde_json::to_string_pretty(&v)
+                .map_err(|e| format!("Failed to serialize {label}: {e}"))?;
+            println!("{rendered}");
+        }
+    }
+    Ok(())
+}
+
 fn cmd_check(
     path: &Path,
     json: bool,
@@ -330,46 +432,60 @@ fn cmd_check(
     emit_vir: bool,
     allow_all: bool,
 ) -> i32 {
+    let path_display = path.display().to_string();
     let files = match collect_vd_files(path) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("error: {e}");
+            emit_cli_error(json, &path_display, "E0001", &e);
             return 1;
         }
     };
 
     if files.is_empty() {
-        eprintln!("error: No .vd files found at '{}'", path.display());
+        let msg = format!("No .vd files found at '{}'", path.display());
+        emit_cli_error(json, &path_display, "E0001", &msg);
         return 1;
     }
 
     let mut had_error = false;
-    // #9: Verify vard.lock integrity/capability drift when present (fail-closed on corrupt vard.toml)
+    let mut seen_manifests = BTreeSet::new();
+    let multi_file = files.len() > 1;
+    let mut tokens_batch: Vec<serde_json::Value> = Vec::new();
+    let mut ast_batch: Vec<serde_json::Value> = Vec::new();
+    let mut vir_batch: Vec<serde_json::Value> = Vec::new();
+
+    // Verify root path's vard.lock if present (fail-closed on corrupt vard.toml).
+    // Deduplicated against manifests discovered for every individual .vd file below.
     match Manifest::find_upward(path) {
         Ok(Some((manifest_path, manifest))) => {
-            let lock_diags = verify_lockfile_diagnostics(&manifest_path, &manifest);
-            if !lock_diags.is_empty() {
-                had_error = true;
-                for d in lock_diags {
-                    if json {
-                        println!("{}", d.to_json_line(""));
-                    } else {
-                        eprintln!("error [{}]: {}", d.code, d.context);
+            let key = std::fs::canonicalize(&manifest_path)
+                .unwrap_or_else(|_| manifest_path.clone());
+            if seen_manifests.insert(key) {
+                let lock_diags = verify_lockfile_diagnostics(&manifest_path, &manifest);
+                if !lock_diags.is_empty() {
+                    had_error = true;
+                    for d in lock_diags {
+                        if json {
+                            println!("{}", d.to_json_line(""));
+                        } else {
+                            eprintln!("error [{}]: {}", d.code, d.context);
+                        }
                     }
                 }
             }
         }
         Ok(None) => {}
         Err(e) => {
-            eprintln!("error: {e}");
+            emit_cli_error(json, &path_display, "E0402", &e);
             return 1;
         }
     }
-    for file in files {
-        let unit = match compile_file_with_options(&file, allow_all, false) {
+
+    for file in &files {
+        let unit = match compile_file_with_options(file, allow_all, true, Some(&mut seen_manifests)) {
             Ok(u) => u,
             Err(e) => {
-                eprintln!("error: {e}");
+                emit_cli_error(json, &file.display().to_string(), "E0001", &e);
                 had_error = true;
                 continue;
             }
@@ -377,14 +493,47 @@ fn cmd_check(
 
         if emit_tokens {
             let (tokens, _) = lexer::tokenize(&unit.source, &unit.file);
-            println!("{}", serde_json::to_string_pretty(&tokens).unwrap_or_default());
+            match serde_json::to_value(&tokens) {
+                Ok(val) => tokens_batch.push(val),
+                Err(e) => {
+                    emit_cli_error(
+                        json,
+                        &unit.file,
+                        "E0002",
+                        &format!("Failed to serialize tokens for '{}': {e}", unit.file),
+                    );
+                    had_error = true;
+                }
+            }
         }
         if emit_ast {
-            println!("{}", serde_json::to_string_pretty(&unit.program).unwrap_or_default());
+            match serde_json::to_value(&unit.program) {
+                Ok(val) => ast_batch.push(val),
+                Err(e) => {
+                    emit_cli_error(
+                        json,
+                        &unit.file,
+                        "E0002",
+                        &format!("Failed to serialize AST for '{}': {e}", unit.file),
+                    );
+                    had_error = true;
+                }
+            }
         }
         if emit_vir {
             if let Some(ref v) = unit.vir {
-                println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+                match serde_json::to_value(v) {
+                    Ok(val) => vir_batch.push(val),
+                    Err(e) => {
+                        emit_cli_error(
+                            json,
+                            &unit.file,
+                            "E0002",
+                            &format!("Failed to serialize VIR for '{}': {e}", unit.file),
+                        );
+                        had_error = true;
+                    }
+                }
             }
         }
 
@@ -403,11 +552,30 @@ fn cmd_check(
         }
     }
 
+    if emit_tokens {
+        if let Err(e) = emit_json_batch(tokens_batch, multi_file, "tokens") {
+            emit_cli_error(json, &path_display, "E0002", &e);
+            had_error = true;
+        }
+    }
+    if emit_ast {
+        if let Err(e) = emit_json_batch(ast_batch, multi_file, "AST") {
+            emit_cli_error(json, &path_display, "E0002", &e);
+            had_error = true;
+        }
+    }
+    if emit_vir {
+        if let Err(e) = emit_json_batch(vir_batch, multi_file, "VIR") {
+            emit_cli_error(json, &path_display, "E0002", &e);
+            had_error = true;
+        }
+    }
+
     if had_error { 1 } else { 0 }
 }
 
 fn cmd_fix(file: &Path, dry_run: bool, allow_all: bool) -> i32 {
-    let unit = match compile_file_with_options(file, allow_all, true) {
+    let unit = match compile_file_with_options(file, allow_all, true, None) {
         Ok(u) => u,
         Err(e) => {
             eprintln!("error: {e}");
@@ -428,16 +596,35 @@ fn cmd_fix(file: &Path, dry_run: bool, allow_all: bool) -> i32 {
     if dry_run {
         println!("Would apply {applied} fix(es) to '{}':\n", file.display());
         print!("{fixed}");
-        return 0;
+        let recheck = compile_source(&fixed, &unit.file, &unit.policy);
+        let had_non_fixable = unit.diagnostics.iter().any(|d| d.is_error() && d.fix.is_none());
+        return if had_non_fixable || recheck.diagnostics.iter().any(|d| d.is_error()) {
+            1
+        } else {
+            0
+        };
     }
 
-    if let Err(e) = std::fs::write(file, &fixed) {
+    if let Err(e) = scaffold::write_file_atomic(file, fixed.as_bytes()) {
         eprintln!("error: Failed to write '{}': {e}", file.display());
         return 1;
     }
 
     println!("\x1b[38;2;16;185;129m✓\x1b[0m Applied {applied} fix(es) to '{}'.", file.display());
-    0
+    match compile_file_with_options(file, allow_all, true, None) {
+        Ok(after) => {
+            if after.diagnostics.iter().any(|d| d.is_error()) {
+                eprint!("{}", diagnostics::render_all(&after.diagnostics, &after.source, false));
+                1
+            } else {
+                0
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
 }
 
 fn cmd_fmt(path: &Path, check_only: bool) -> i32 {
@@ -451,10 +638,10 @@ fn cmd_fmt(path: &Path, check_only: bool) -> i32 {
 
     let mut unformatted = 0usize;
     for file in files {
-        let src = match std::fs::read_to_string(&file) {
+        let src = match read_source_bounded(&file) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("error: Failed to read '{}': {e}", file.display());
+                eprintln!("error: {e}");
                 return 1;
             }
         };
@@ -464,7 +651,7 @@ fn cmd_fmt(path: &Path, check_only: bool) -> i32 {
                 eprintln!("would reformat: {}", file.display());
                 unformatted += 1;
             } else {
-                if let Err(e) = std::fs::write(&file, &formatted) {
+                if let Err(e) = scaffold::write_file_atomic(&file, formatted.as_bytes()) {
                     eprintln!("error: Failed to write '{}': {e}", file.display());
                     return 1;
                 }
@@ -490,15 +677,15 @@ fn cmd_test(path: &Path, allow_all: bool) -> i32 {
     };
 
     if files.is_empty() {
-        println!("No .vd test files found at '{}'.", path.display());
-        return 0;
+        eprintln!("error: No .vd test files found at '{}'.", path.display());
+        return 1;
     }
 
     let mut passed = 0usize;
     let mut failed = 0usize;
 
     for file in files {
-        let unit = match compile_file_with_options(&file, allow_all, true) {
+        let unit = match compile_file_with_options(&file, allow_all, true, None) {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("\x1b[38;2;239;68;68m✗\x1b[0m {} — {e}", file.display());
@@ -572,8 +759,14 @@ fn cmd_test(path: &Path, allow_all: bool) -> i32 {
     if failed > 0 { 1 } else { 0 }
 }
 
-fn cmd_build(file: &Path, out: Option<&Path>, target: BuildTarget, allow_all: bool) -> i32 {
-    let unit = match compile_file_with_options(file, allow_all, true) {
+fn cmd_build(
+    file: &Path,
+    out: Option<&Path>,
+    target: BuildTarget,
+    allow_all: bool,
+    unsafe_preview: bool,
+) -> i32 {
+    let unit = match compile_file_with_options(file, allow_all, true, None) {
         Ok(u) => u,
         Err(e) => {
             eprintln!("error: {e}");
@@ -590,9 +783,22 @@ fn cmd_build(file: &Path, out: Option<&Path>, target: BuildTarget, allow_all: bo
         return 1;
     };
 
+    if matches!(target, BuildTarget::Rust) {
+        let unsupported = build_emit::unsupported_rust_features(&vir_prog);
+        if !unsupported.is_empty() && !unsafe_preview {
+            for w in &unsupported {
+                eprintln!("error[target=rust]: {w}");
+            }
+            eprintln!(
+                "error: Refusing to emit unsandboxed Rust preview without --unsafe-preview."
+            );
+            return 1;
+        }
+    }
+
     let result = match target {
         BuildTarget::Vir => build_emit::emit_vir_bundle(&vir_prog, file, out),
-        BuildTarget::Rust => build_emit::emit_rust_preview(&vir_prog, file, out),
+        BuildTarget::Rust => build_emit::emit_rust_preview_checked(&vir_prog, file, out, unsafe_preview),
     };
 
     match result {
@@ -614,14 +820,19 @@ fn cmd_build(file: &Path, out: Option<&Path>, target: BuildTarget, allow_all: bo
 }
 
 fn collect_vd_files(path: &Path) -> Result<Vec<PathBuf>, String> {
-    if path.is_file() {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|_| format!("Path '{}' does not exist.", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("Refusing to follow symlink '{}'.", path.display()));
+    }
+    if meta.is_file() {
         return Ok(vec![path.to_path_buf()]);
     }
-    if !path.is_dir() {
-        return Err(format!("Path '{}' does not exist.", path.display()));
+    if !meta.is_dir() {
+        return Err(format!("Path '{}' is not a regular file or directory.", path.display()));
     }
     let mut files = Vec::new();
-    let mut visited = std::collections::BTreeSet::new();
+    let mut visited = BTreeSet::new();
     collect_recursive(path, &mut visited, &mut files)?;
     files.sort();
     Ok(files)
@@ -629,7 +840,7 @@ fn collect_vd_files(path: &Path) -> Result<Vec<PathBuf>, String> {
 
 fn collect_recursive(
     dir: &Path,
-    visited: &mut std::collections::BTreeSet<PathBuf>,
+    visited: &mut BTreeSet<PathBuf>,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -655,6 +866,41 @@ fn collect_recursive(
     Ok(())
 }
 
+/// Strictly validates a GitHub release tag against `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`.
+fn is_valid_release_tag(tag: &str) -> bool {
+    let Some(rest) = tag.strip_prefix('v') else {
+        return false;
+    };
+    let (core, pre) = match rest.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (rest, None),
+    };
+    let mut parts = core.split('.');
+    let Some(major) = parts.next() else { return false };
+    let Some(minor) = parts.next() else { return false };
+    let Some(patch) = parts.next() else { return false };
+    if parts.next().is_some() {
+        return false;
+    }
+    let digits_only = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits_only(major) || !digits_only(minor) || !digits_only(patch) {
+        return false;
+    }
+    if let Some(p) = pre {
+        if p.is_empty()
+            || p.starts_with('.')
+            || p.ends_with('.')
+            || p.contains("..")
+            || !p
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_UPGRADE_METADATA_BYTES: usize = 1024 * 1024;
 
@@ -667,8 +913,6 @@ fn cmd_upgrade() -> i32 {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn cmd_upgrade() -> i32 {
-    use std::io::Read;
-
     let current = env!("CARGO_PKG_VERSION");
     println!("Current version: vard v{current}");
     let url = "https://api.github.com/repos/Sarthak702-droid/Vard/releases/latest";
@@ -682,41 +926,92 @@ fn cmd_upgrade() -> i32 {
     {
         Ok(resp) => {
             let mut buf = Vec::new();
-            let read_ok = resp
+            let read_res = resp
                 .into_reader()
                 .take((MAX_UPGRADE_METADATA_BYTES + 1) as u64)
-                .read_to_end(&mut buf)
-                .is_ok();
-            if read_ok && buf.len() <= MAX_UPGRADE_METADATA_BYTES {
-                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&buf) {
-                    if let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) {
-                        let safe_tag: String = tag
-                            .chars()
-                            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-                            .collect();
-                        if !safe_tag.is_empty() {
-                            println!("Latest release: {safe_tag}");
-                            let latest = safe_tag.strip_prefix('v').unwrap_or(&safe_tag);
-                            if latest == current {
-                                println!("You are already on the latest version.");
-                            } else if cfg!(windows) {
-                                println!("Upgrade with:");
-                                println!("  irm https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.ps1 | iex");
-                            } else {
-                                println!("Upgrade with:");
-                                println!("  curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.sh | sh");
-                            }
-                            return 0;
-                        }
-                    }
-                }
+                .read_to_end(&mut buf);
+            if let Err(e) = read_res {
+                eprintln!("error: Failed to read release metadata: {e}");
+                return 1;
             }
-            println!("No published release tag found yet.");
+            if buf.len() > MAX_UPGRADE_METADATA_BYTES {
+                eprintln!("error: Release metadata response exceeded maximum allowed size.");
+                return 1;
+            }
+            let json: serde_json::Value = match serde_json::from_slice(&buf) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: Invalid JSON in release metadata: {e}");
+                    return 1;
+                }
+            };
+            let Some(tag) = json.get("tag_name").and_then(|v| v.as_str()) else {
+                eprintln!("error: Release metadata is missing a valid 'tag_name' field.");
+                return 1;
+            };
+            if !is_valid_release_tag(tag) {
+                eprintln!("error: Refusing unexpected release tag format '{tag}'.");
+                return 1;
+            }
+            println!("Latest release: {tag}");
+            let latest = tag.strip_prefix('v').unwrap_or(tag);
+            if latest == current {
+                println!("You are already on the latest version.");
+            } else if cfg!(windows) {
+                println!("Release page: https://github.com/Sarthak702-droid/Vard/releases/tag/{tag}");
+                println!("Pinned installer URL:");
+                println!("  https://raw.githubusercontent.com/Sarthak702-droid/Vard/{tag}/install.ps1");
+                println!("Verify before running:");
+                println!("  1. Download the script and release archive from the tag above.");
+                println!("  2. Verify provenance with: gh attestation verify <archive> --repo Sarthak702-droid/Vard");
+                println!("  3. Verify SHA-256 against the release SHA256SUMS file (Get-FileHash -Algorithm SHA256).");
+                println!("  4. Inspect install.ps1 before executing it.");
+            } else {
+                println!("Release page: https://github.com/Sarthak702-droid/Vard/releases/tag/{tag}");
+                println!("Pinned installer URL:");
+                println!("  https://raw.githubusercontent.com/Sarthak702-droid/Vard/{tag}/install.sh");
+                println!("Verify before running:");
+                println!("  1. Download the script and release archive from the tag above.");
+                println!("  2. Verify provenance with: gh attestation verify <archive> --repo Sarthak702-droid/Vard");
+                println!("  3. Verify SHA-256 against the release SHA256SUMS file (sha256sum -c).");
+                println!("  4. Inspect install.sh before running `sh install.sh`.");
+            }
             0
         }
-        Err(_) => {
-            println!("No published GitHub release available yet (running from source v{current}).");
+        Err(ureq::Error::Status(404, _)) => {
+            println!("No published GitHub release available yet (HTTP 404; running from source v{current}).");
             0
         }
+        Err(ureq::Error::Status(code, resp)) => {
+            eprintln!(
+                "error: GitHub API returned HTTP {code} ({}).",
+                resp.status_text()
+            );
+            1
+        }
+        Err(ureq::Error::Transport(t)) => {
+            eprintln!("error: Failed to check for updates (network/TLS error): {t}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_tag_validation_strict_semver() {
+        assert!(is_valid_release_tag("v0.1.0"));
+        assert!(is_valid_release_tag("v1.23.45"));
+        assert!(is_valid_release_tag("v1.2.3-rc.1"));
+        assert!(is_valid_release_tag("v2.0.0-alpha-1"));
+        assert!(!is_valid_release_tag("0.1.0"));
+        assert!(!is_valid_release_tag("v1.2"));
+        assert!(!is_valid_release_tag("v1.2.3/evil"));
+        assert!(!is_valid_release_tag("v1.2.3-../evil"));
+        assert!(!is_valid_release_tag("v1.2.3;sh"));
+        assert!(!is_valid_release_tag("v1.2.3-"));
+        assert!(!is_valid_release_tag("main"));
     }
 }

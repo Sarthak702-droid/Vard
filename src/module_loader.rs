@@ -2,7 +2,14 @@ use crate::ast::{Capability, Item};
 use crate::manifest::{CapabilityPolicy, Manifest};
 use crate::parser::parse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+
+/// Maximum nesting depth allowed when resolving recursive module imports.
+const MAX_IMPORT_DEPTH: usize = 32;
+
+/// Maximum byte size allowed when reading a single `.vd` module file.
+const MAX_MODULE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// A resolved local or manifest-declared `.vd` module with its attenuated policy.
 #[derive(Debug, Clone)]
@@ -46,12 +53,12 @@ pub fn attenuate_policy(parent: &CapabilityPolicy, child: &CapabilityPolicy) -> 
                 let mut narrowed = BTreeSet::new();
                 for ch in &child.allowed_net_hosts {
                     if host_rule_allowed_by(ch, &parent.allowed_net_hosts) {
-                        narrowed.insert(ch.clone());
+                        narrowed.insert(ch.to_lowercase());
                     }
                 }
                 for ph in &parent.allowed_net_hosts {
                     if host_rule_allowed_by(ph, &child.allowed_net_hosts) {
-                        narrowed.insert(ph.clone());
+                        narrowed.insert(ph.to_lowercase());
                     }
                 }
                 (true, narrowed)
@@ -94,12 +101,50 @@ pub fn attenuate_policy(parent: &CapabilityPolicy, child: &CapabilityPolicy) -> 
 
 fn host_rule_allowed_by(rule: &str, allowed_set: &BTreeSet<String>) -> bool {
     let r = rule.to_lowercase();
-    allowed_set.iter().any(|a| {
-        a == "*"
-            || r == *a
-            || (a.starts_with("*.") && r.ends_with(&a[1..]) && !r.starts_with("*."))
-            || (a.starts_with("*.") && r.starts_with("*.") && r[1..].ends_with(&a[1..]))
+    allowed_set.iter().any(|raw| {
+        let a = raw.to_lowercase();
+        if a == "*" || r == a {
+            return true;
+        }
+        if let Some(suffix) = a.strip_prefix("*.") {
+            if suffix.is_empty() {
+                return false;
+            }
+            let dot_suffix = format!(".{suffix}");
+            if let Some(r_suffix) = r.strip_prefix("*.") {
+                if r_suffix.is_empty() || r_suffix.starts_with('.') {
+                    return false;
+                }
+                let r_dot = format!(".{r_suffix}");
+                return r_dot == dot_suffix || r_dot.ends_with(&dot_suffix);
+            }
+            return r.ends_with(&dot_suffix) && r.len() > dot_suffix.len();
+        }
+        false
     })
+}
+
+fn policy_eq(a: &CapabilityPolicy, b: &CapabilityPolicy) -> bool {
+    if a.allowed_caps != b.allowed_caps
+        || a.net_host_restricted != b.net_host_restricted
+        || a.files_read_restricted != b.files_read_restricted
+        || a.files_write_restricted != b.files_write_restricted
+    {
+        return false;
+    }
+    let a_hosts: BTreeSet<String> = a.allowed_net_hosts.iter().map(|h| h.to_lowercase()).collect();
+    let b_hosts: BTreeSet<String> = b.allowed_net_hosts.iter().map(|h| h.to_lowercase()).collect();
+    if a_hosts != b_hosts {
+        return false;
+    }
+    let a_read: BTreeSet<&Path> = a.allowed_read_paths.iter().map(PathBuf::as_path).collect();
+    let b_read: BTreeSet<&Path> = b.allowed_read_paths.iter().map(PathBuf::as_path).collect();
+    if a_read != b_read {
+        return false;
+    }
+    let a_write: BTreeSet<&Path> = a.allowed_write_paths.iter().map(PathBuf::as_path).collect();
+    let b_write: BTreeSet<&Path> = b.allowed_write_paths.iter().map(PathBuf::as_path).collect();
+    a_write == b_write
 }
 
 fn intersect_roots(
@@ -134,9 +179,11 @@ fn intersect_roots(
 }
 
 /// Resolves a multi-file `.vd` module graph rooted at `root_dir`, enforcing:
-/// - canonical root confinement (no `..` or symlink escapes),
+/// - canonical root confinement (no `..`, absolute, drive-prefix, or symlink escapes),
 /// - cycle detection with explicit error chain,
-/// - strict capability attenuation against the root `manifest` policy.
+/// - maximum import depth and bounded module file reads,
+/// - strict capability attenuation against the root `manifest` policy (including diamond imports
+///   and local `path` dependencies imported directly).
 pub fn resolve_module_graph(
     entry_path: &Path,
     root_dir: &Path,
@@ -159,6 +206,7 @@ pub fn resolve_module_graph(
         &canon_root,
         manifest,
         &root_policy,
+        0,
         &mut active_stack,
         &mut modules,
         &mut order,
@@ -167,7 +215,45 @@ pub fn resolve_module_graph(
     Ok(ModuleGraph { modules, order })
 }
 
-fn canonical_confined_file(path: &Path, canon_root: &Path) -> Result<PathBuf, String> {
+fn has_windows_drive_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn validate_relative_specifier(raw: &str, context: &str) -> Result<(), String> {
+    if raw.is_empty() {
+        return Err(format!("{context} must not be empty."));
+    }
+    if raw.contains('\0') {
+        return Err(format!("{context} '{raw}' contains a forbidden NUL byte."));
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') || Path::new(raw).is_absolute() {
+        return Err(format!("{context} '{raw}' must not be an absolute path."));
+    }
+    if has_windows_drive_prefix(raw) {
+        return Err(format!(
+            "{context} '{raw}' contains a forbidden drive prefix."
+        ));
+    }
+    if raw.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(format!(
+            "{context} '{raw}' contains forbidden parent traversal ('..')."
+        ));
+    }
+    if Path::new(raw).components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return Err(format!(
+            "{context} '{raw}' contains forbidden path traversal or root component."
+        ));
+    }
+    Ok(())
+}
+
+fn canonical_confined_path(path: &Path, canon_root: &Path) -> Result<PathBuf, String> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(format!(
             "Import path '{}' contains forbidden parent traversal ('..').",
@@ -183,21 +269,97 @@ fn canonical_confined_file(path: &Path, canon_root: &Path) -> Result<PathBuf, St
             canon_root.display()
         ));
     }
+    Ok(canon)
+}
+
+fn canonical_confined_file(path: &Path, canon_root: &Path) -> Result<PathBuf, String> {
+    let canon = canonical_confined_path(path, canon_root)?;
     if !canon.is_file() {
         return Err(format!("Module '{}' is not a file.", path.display()));
     }
     Ok(canon)
 }
 
+fn read_module_bounded(path: &Path) -> Result<String, String> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to open module '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat module '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("Module '{}' is not a regular file.", path.display()));
+    }
+    if meta.len() > MAX_MODULE_FILE_BYTES {
+        return Err(format!(
+            "Module '{}' exceeds maximum allowed size ({MAX_MODULE_FILE_BYTES} bytes).",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(MAX_MODULE_FILE_BYTES) as usize);
+    file.take(MAX_MODULE_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read module '{}': {e}", path.display()))?;
+    if buf.len() as u64 > MAX_MODULE_FILE_BYTES {
+        return Err(format!(
+            "Module '{}' exceeds maximum allowed size ({MAX_MODULE_FILE_BYTES} bytes).",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| format!("Module '{}' is not valid UTF-8: {e}", path.display()))
+}
+
+fn attenuate_matching_local_dep_policy(
+    canon_target: &Path,
+    canon_root: &Path,
+    manifest: Option<&Manifest>,
+    parent_policy: &CapabilityPolicy,
+) -> Result<CapabilityPolicy, String> {
+    let Some(m) = manifest else {
+        return Ok(parent_policy.clone());
+    };
+    let mut policy = parent_policy.clone();
+    for (dep_name, spec) in &m.dependencies {
+        if let crate::manifest::DependencySpec::Detailed(d) = spec {
+            if let Some(rel) = &d.path {
+                if validate_relative_specifier(rel, "Dependency path").is_err() {
+                    continue;
+                }
+                let candidate = canon_root.join(rel);
+                let Ok(canon_dep) = std::fs::canonicalize(&candidate) else {
+                    continue;
+                };
+                if !canon_dep.starts_with(canon_root) {
+                    continue;
+                }
+                if canon_target.starts_with(&canon_dep) {
+                    if let Some(dep_policy) = m.dependency_policy_at(dep_name, Some(canon_root))? {
+                        policy = attenuate_policy(&policy, &dep_policy);
+                    }
+                }
+            }
+        }
+    }
+    Ok(policy)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn visit_module(
     module_path: &Path,
     canon_root: &Path,
     manifest: Option<&Manifest>,
     effective_policy: &CapabilityPolicy,
+    depth: usize,
     active_stack: &mut Vec<PathBuf>,
     modules: &mut BTreeMap<PathBuf, ResolvedModule>,
     order: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
+    if depth > MAX_IMPORT_DEPTH {
+        return Err(format!(
+            "Maximum module import depth ({MAX_IMPORT_DEPTH}) exceeded while resolving '{}'.",
+            module_path.display()
+        ));
+    }
     if let Some(pos) = active_stack.iter().position(|p| p == module_path) {
         let mut chain: Vec<String> = active_stack[pos..]
             .iter()
@@ -206,12 +368,48 @@ fn visit_module(
         chain.push(module_path.display().to_string());
         return Err(format!("Cyclic module import detected: {}", chain.join(" -> ")));
     }
-    if modules.contains_key(module_path) {
-        return Ok(());
+
+    // On diamond revisit, intersect the existing module policy with the new caller's policy
+    // so an earlier broader caller cannot poison a later narrower caller. If narrowed,
+    // propagate the narrower policy down through transitive imports.
+    if let Some(existing) = modules.get(module_path) {
+        let narrowed = attenuate_policy(&existing.policy, effective_policy);
+        if policy_eq(&existing.policy, &narrowed) {
+            return Ok(());
+        }
+        let import_names = existing.imports.clone();
+        if let Some(entry) = modules.get_mut(module_path) {
+            entry.policy = narrowed.clone();
+        }
+        let parent_dir = module_path.parent().unwrap_or(canon_root);
+        active_stack.push(module_path.to_path_buf());
+        let res = (|| -> Result<(), String> {
+            for module in &import_names {
+                let (dep_path, dep_policy) = resolve_import_target(
+                    module,
+                    parent_dir,
+                    canon_root,
+                    manifest,
+                    &narrowed,
+                )?;
+                visit_module(
+                    &dep_path,
+                    canon_root,
+                    manifest,
+                    &dep_policy,
+                    depth + 1,
+                    active_stack,
+                    modules,
+                    order,
+                )?;
+            }
+            Ok(())
+        })();
+        active_stack.pop();
+        return res;
     }
 
-    let source = std::fs::read_to_string(module_path)
-        .map_err(|e| format!("Failed to read module '{}': {e}", module_path.display()))?;
+    let source = read_module_bounded(module_path)?;
     let file_label = module_path.display().to_string();
     let (program, diags) = parse(&source, &file_label);
     if let Some(err) = diags.iter().find(|d| d.is_error()) {
@@ -222,36 +420,38 @@ fn visit_module(
     let mut import_names = Vec::new();
     active_stack.push(module_path.to_path_buf());
 
-    for item in &program.items {
-        if let Item::Import { module, .. } = item {
-            if module.contains("..") {
-                active_stack.pop();
-                return Err(format!(
-                    "Import '{module}' in '{}' contains forbidden '..' traversal.",
-                    module_path.display()
-                ));
+    let res = (|| -> Result<(), String> {
+        for item in &program.items {
+            if let Item::Import { module, .. } = item {
+                validate_relative_specifier(
+                    module,
+                    &format!("Import in '{}'", module_path.display()),
+                )?;
+                import_names.push(module.clone());
+                let (dep_path, dep_policy) = resolve_import_target(
+                    module,
+                    parent_dir,
+                    canon_root,
+                    manifest,
+                    effective_policy,
+                )?;
+                visit_module(
+                    &dep_path,
+                    canon_root,
+                    manifest,
+                    &dep_policy,
+                    depth + 1,
+                    active_stack,
+                    modules,
+                    order,
+                )?;
             }
-            import_names.push(module.clone());
-            let (dep_path, dep_policy) = resolve_import_target(
-                module,
-                parent_dir,
-                canon_root,
-                manifest,
-                effective_policy,
-            )?;
-            visit_module(
-                &dep_path,
-                canon_root,
-                manifest,
-                &dep_policy,
-                active_stack,
-                modules,
-                order,
-            )?;
         }
-    }
-
+        Ok(())
+    })();
     active_stack.pop();
+    res?;
+
     let name = module_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -277,10 +477,13 @@ fn resolve_import_target(
     manifest: Option<&Manifest>,
     parent_policy: &CapabilityPolicy,
 ) -> Result<(PathBuf, CapabilityPolicy), String> {
+    validate_relative_specifier(module, "Import path")?;
+
     if module.ends_with(".vd") || module.contains('/') || module.contains('\\') {
         let candidate = parent_dir.join(module);
         let canon = canonical_confined_file(&candidate, canon_root)?;
-        return Ok((canon, parent_policy.clone()));
+        let policy = attenuate_matching_local_dep_policy(&canon, canon_root, manifest, parent_policy)?;
+        return Ok((canon, policy));
     }
 
     if let Some(m) = manifest {
@@ -288,14 +491,22 @@ fn resolve_import_target(
             let attenuated = attenuate_policy(parent_policy, &dep_policy);
             if let Some(crate::manifest::DependencySpec::Detailed(d)) = m.dependencies.get(module) {
                 if let Some(rel) = &d.path {
+                    validate_relative_specifier(rel, &format!("Dependency '{module}' path"))?;
                     let base = canon_root.join(rel);
-                    let entry = if base.is_dir() {
-                        base.join("main.vd")
+                    let canon_base = canonical_confined_path(&base, canon_root)?;
+                    let entry = if canon_base.is_dir() {
+                        canon_base.join("main.vd")
                     } else {
-                        base
+                        canon_base
                     };
                     let canon = canonical_confined_file(&entry, canon_root)?;
-                    return Ok((canon, attenuated));
+                    let final_policy = attenuate_matching_local_dep_policy(
+                        &canon,
+                        canon_root,
+                        Some(m),
+                        &attenuated,
+                    )?;
+                    return Ok((canon, final_policy));
                 }
             }
             return Err(format!(
@@ -348,6 +559,22 @@ mod tests {
     }
 
     #[test]
+    fn host_rule_allowed_by_lowercases_both_and_rejects_bare_dot_suffix() {
+        let mut allowed = BTreeSet::new();
+        allowed.insert("*.Example.COM".to_string());
+        assert!(host_rule_allowed_by("API.example.com", &allowed));
+        assert!(host_rule_allowed_by("*.sub.EXAMPLE.com", &allowed));
+        assert!(!host_rule_allowed_by(".example.com", &allowed));
+        assert!(!host_rule_allowed_by("example.com", &allowed));
+        assert!(!host_rule_allowed_by("*..example.com", &allowed));
+        assert!(!host_rule_allowed_by("*.", &allowed));
+
+        let mut exact = BTreeSet::new();
+        exact.insert("API.Service.Local".to_string());
+        assert!(host_rule_allowed_by("api.service.local", &exact));
+    }
+
+    #[test]
     fn resolves_local_modules_and_detects_cycles() {
         let dir = tmp_dir("ok");
         std::fs::write(dir.join("helper.vd"), "fn one() -> Int:\n    1\n").unwrap();
@@ -367,11 +594,115 @@ mod tests {
     }
 
     #[test]
-    fn blocks_parent_traversal_imports() {
+    fn blocks_parent_traversal_absolute_and_drive_imports_but_allows_double_dot_filenames() {
         let dir = tmp_dir("trav");
         std::fs::write(dir.join("main.vd"), "import \"../secret.vd\"\n").unwrap();
         let err = resolve_module_graph(&dir.join("main.vd"), &dir, None).unwrap_err();
         assert!(err.contains("traversal"), "unexpected err: {err}");
+
+        for bad in ["..\\secret.vd", "/etc/passwd.vd", "\\windows\\a.vd", "C:foo.vd", "C:\\foo.vd"] {
+            std::fs::write(dir.join("main.vd"), format!("import \"{bad}\"\n")).unwrap();
+            let err = resolve_module_graph(&dir.join("main.vd"), &dir, None).unwrap_err();
+            assert!(!err.is_empty(), "expected error for {bad}");
+        }
+
+        // Filenames containing `..` as part of a normal name component are allowed.
+        std::fs::write(dir.join("v1..2.vd"), "fn ver() -> Int:\n    2\n").unwrap();
+        std::fs::write(dir.join("main.vd"), "import \"v1..2.vd\"\nfn main():\n    2\n").unwrap();
+        let graph = resolve_module_graph(&dir.join("main.vd"), &dir, None).unwrap();
+        assert_eq!(graph.order.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diamond_import_intersects_policies_instead_of_first_caller_winning() {
+        let dir = tmp_dir("diamond");
+        std::fs::write(dir.join("leaf.vd"), "fn leaf() -> Int:\n    1\n").unwrap();
+        std::fs::write(dir.join("shared.vd"), "import \"leaf.vd\"\nfn s() -> Int:\n    1\n").unwrap();
+        std::fs::write(dir.join("dep_a.vd"), "import \"shared.vd\"\nfn a() -> Int:\n    1\n").unwrap();
+        std::fs::write(dir.join("dep_b.vd"), "import \"shared.vd\"\nfn b() -> Int:\n    1\n").unwrap();
+        std::fs::write(
+            dir.join("main.vd"),
+            "import \"dep_a\"\nimport \"dep_b\"\nfn main():\n    1\n",
+        )
+        .unwrap();
+        let manifest = Manifest::parse(
+            r#"
+[package]
+name = "diamond"
+version = "0.1.0"
+
+[capabilities]
+allow = ["net:api.a.com"]
+
+[dependencies]
+dep_a = { path = "dep_a.vd", allow = ["net:api.a.com"] }
+dep_b = { path = "dep_b.vd", allow = [] }
+"#,
+        )
+        .unwrap();
+        let graph = resolve_module_graph(&dir.join("main.vd"), &dir, Some(&manifest)).unwrap();
+        let canon_shared = std::fs::canonicalize(dir.join("shared.vd")).unwrap();
+        let canon_leaf = std::fs::canonicalize(dir.join("leaf.vd")).unwrap();
+        let canon_dep_a = std::fs::canonicalize(dir.join("dep_a.vd")).unwrap();
+
+        assert!(graph.modules[&canon_dep_a].policy.permits_host("api.a.com"));
+        assert!(!graph.modules[&canon_shared].policy.permits(Capability::Net));
+        assert!(!graph.modules[&canon_leaf].policy.permits(Capability::Net));
+        assert_eq!(graph.order.len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_path_import_of_local_dependency_still_attenuates_scope() {
+        let dir = tmp_dir("direct_dep");
+        std::fs::create_dir_all(dir.join("deps/restricted")).unwrap();
+        std::fs::write(
+            dir.join("deps/restricted/util.vd"),
+            "fn helper() -> Int:\n    1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.vd"),
+            "import \"deps/restricted/util.vd\"\nfn main():\n    1\n",
+        )
+        .unwrap();
+        let manifest = Manifest::parse(
+            r#"
+[package]
+name = "app"
+version = "0.1.0"
+
+[capabilities]
+allow = ["net:api.example.com", "env"]
+
+[dependencies]
+restricted = { path = "deps/restricted", allow = [] }
+"#,
+        )
+        .unwrap();
+        let graph = resolve_module_graph(&dir.join("main.vd"), &dir, Some(&manifest)).unwrap();
+        let canon_util = std::fs::canonicalize(dir.join("deps/restricted/util.vd")).unwrap();
+        assert!(!graph.modules[&canon_util].policy.permits(Capability::Net));
+        assert!(!graph.modules[&canon_util].policy.permits(Capability::Env));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_max_import_depth() {
+        let dir = tmp_dir("depth");
+        let total = MAX_IMPORT_DEPTH + 2;
+        for i in 0..total {
+            let content = if i + 1 < total {
+                format!("import \"m{}.vd\"\n", i + 1)
+            } else {
+                "fn end() -> Int:\n    1\n".to_string()
+            };
+            std::fs::write(dir.join(format!("m{i}.vd")), content).unwrap();
+        }
+        let err = resolve_module_graph(&dir.join("m0.vd"), &dir, None).unwrap_err();
+        assert!(err.contains("depth"), "unexpected err: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

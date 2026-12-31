@@ -5,13 +5,14 @@
 
 ## Core Rules
 1. Indentation-based scoping: blocks start with `:` followed by 4-space indentation. No braces `{}` or semicolons `;`.
-2. Immutable by default: `name = "Vard"`. Opt in to mutation with `var retries = 0`.
+2. Immutable by default: `name = "Vard"`. Opt in to mutation with `var retries = 0`. Mutable variables support compound assignments: `+=`, `-=`, `*=`, `/=`.
 3. Plain English keywords: `and`, `or`, `not`, `in`, `is`, `when`, `needs`, `allow`, `cell`.
 4. Static types: `Text`, `Int`, `Float`, `Bool`, `List`, `Map`, `List[T]`, `Map[K, V]`, `Result[T, CellError]`, `Unit`.
 5. No null: optional values use `T?` with `none` and fallback via `or` (`user.email or "fallback"`).
 6. Algebraic choices & exhaustive `when` matching replace try/catch.
 7. String interpolation uses `{expr}` inside double quotes: `"Hi {user} (#{id})"`. Escape literal braces with `\{` and `\}`.
 8. Comments start with `#`.
+9. Fail-closed standalone default: if `vard.toml` is missing, invalid, or omits `[capabilities]`, Vard denies all gated capabilities by default. Pass `--allow-all` only as an explicit unsafe opt-in for standalone scripts.
 
 ## Capabilities (Zero Ambient Authority)
 Only 4 core capabilities exist in v0.1:
@@ -19,6 +20,8 @@ Only 4 core capabilities exist in v0.1:
 - `files.read` — `files.read(path)`, `files.exists(path)`, `files.list(path)` (dir-scopable in `vard.toml`: `files.read:./data`)
 - `files.write` — `files.write(path, content)`, `files.append(path, content)`, `files.delete(path)` (dir-scopable in `vard.toml`: `files.write:./out`)
 - `env` — `env.get(key)`, `env.has(key)`, `env.keys()`
+
+Declare a single capability with `needs net` or multiple capabilities using bracket syntax `needs [net, env]`.
 
 Pure host helpers (no capability required):
 - `terminal.print(...)`, `terminal.eprint(...)`, `print(...)`
@@ -37,6 +40,7 @@ String/List/Map methods: `.len()`, `.upper()`, `.lower()`, `.trim()`, `.split(se
 ```vd
 title = "Production Gateway"
 var active_connections = 0
+active_connections += 1
 endpoints = ["/v1/health", "/v1/charge", "/v1/telemetry"]
 
 fn greet(user: Text, formal: Bool = false) -> Text:
@@ -78,6 +82,11 @@ fn fetch_exchange_rate(currency: Text) -> Float needs net:
     response = net.get("https://api.exchange.internal/v1/{currency}")
     response.json.get_float("rate")
 
+fn fetch_with_token(currency: Text) -> Float needs [net, env]:
+    token = env.get("API_TOKEN") or "dev"
+    response = net.get("https://api.exchange.internal/v1/{currency}?token={token}")
+    response.json.get_float("rate")
+
 fn main():
     rate_task = cell allow [net], timeout 2s, retry 2:
         fetch_exchange_rate("EUR")
@@ -106,13 +115,15 @@ stripe_sdk = { version = "3.4.1", allow = ["net:api.stripe.com"] }
 
 ## CLI Workflow
 - `vard new <name>` — scaffold project
-- `vard run <file>` — check + execute
-- `vard check <path> [--json] [--emit-tokens] [--emit-ast] [--emit-vir]` — verify
-- `vard fix <file>` — auto-apply remediation fixes (e.g. insert `needs <cap>`)
+- `vard run <file> [--allow-all]` — check + verify `vard.lock` + execute
+- `vard check <path> [--json] [--emit-tokens] [--emit-ast] [--emit-vir] [--allow-all]` — verify
+- `vard fix <file> [--dry-run] [--allow-all]` — auto-apply remediation fixes (e.g. insert `needs <cap>`)
 - `vard fmt <path> [--check]` — format to 4-space style
-- `vard test [path]` — execute `.vd` test suite
+- `vard test [path] [--allow-all]` — execute `.vd` test suite (isolated; fails on unhandled `Broken`)
 - `vard add <pkg> [--allow <cap>] [--yes]` — inspect nutrition label & add dependency
-- `vard build <file> [--target vir|rust]` — build VIR bundle or Rust preview
+- `vard build <file> [--target vir|rust] [--allow-all]` — build VIR bundle or Rust preview
+- `vard lsp` — start the Vard Language Server Protocol endpoint
+- `vard upgrade` — check for Vard toolchain updates
 
 ## Common Diagnostic Codes (`--json`)
 JSON-lines format:
@@ -121,7 +132,8 @@ JSON-lines format:
 - `E0101`–`E0105`: Lexer errors (indentation, unterminated string, invalid char/interp/number)
 - `E0201`–`E0205`: Parser errors (unexpected token, missing block indent, invalid pattern/decl/cell)
 - `E0301`–`E0308`: Type & semantic errors (type mismatch, undefined symbol, immutable reassign, non-exhaustive `when`, arity, unknown field, return mismatch, duplicate decl)
-- `E0401`: Undeclared capability access (add `needs <cap>` or wrap in `cell allow [<cap>]:`)
+- `E0401`: Undeclared capability access (add `needs <cap>` or `needs [<cap>, ...]`, or wrap in `cell allow [<cap>]:`)
 - `E0402`: Capability denied by `vard.toml`
-- `E0403`: Network host denied by scoped `net:<host>` rule
+- `E0403`: Network host denied by scoped `net:<host>` rule, denied file path, or suspicious import path
 - `E0405`: Capability not granted to enclosing `cell allow [...]`
+- `E0501`: Lockfile (`vard.lock`) capability drift detected by `vard check`, `run`, `fix`, `test`, or `build`

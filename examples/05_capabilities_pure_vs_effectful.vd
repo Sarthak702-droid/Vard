@@ -9,7 +9,7 @@ fn fetch_exchange_rate(currency: Text) -> Float needs net:
     response = net.get("https://api.exchange.internal/v1/{currency}")
     response.json.get_float("rate")
 
-fn main():
+fn main() needs net:
     fee = calculate_fee(100.0, 0.029)
     terminal.print("Pure fee calculation: {fee}")
 

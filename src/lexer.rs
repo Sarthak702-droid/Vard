@@ -105,7 +105,7 @@ pub fn tokenize_with_offset(source: &str, file: &str, base_offset: usize) -> (Ve
         base_offset,
         indent_stack: vec![0],
         at_line_start: true,
-        paren_depth: 0,
+        delim_stack: Vec::new(),
         tokens: Vec::new(),
         diagnostics: Vec::new(),
     };
@@ -121,7 +121,7 @@ struct Lexer<'a> {
     base_offset: usize,
     indent_stack: Vec<usize>,
     at_line_start: bool,
-    paren_depth: usize,
+    delim_stack: Vec<u8>,
     tokens: Vec<Token>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -153,9 +153,15 @@ impl<'a> Lexer<'a> {
         });
     }
 
+    fn close_delim(&mut self, closing: u8) {
+        if let Some(idx) = self.delim_stack.iter().rposition(|&c| c == closing) {
+            self.delim_stack.truncate(idx);
+        }
+    }
+
     fn run(&mut self) {
         while self.pos < self.bytes.len() {
-            if self.at_line_start && self.paren_depth == 0 {
+            if self.at_line_start && self.delim_stack.is_empty() {
                 if !self.handle_indentation() {
                     continue;
                 }
@@ -173,7 +179,7 @@ impl<'a> Lexer<'a> {
                 b'\n' => {
                     let start = self.pos;
                     self.pos += 1;
-                    if self.paren_depth == 0 {
+                    if self.delim_stack.is_empty() {
                         // Avoid emitting duplicate newlines
                         if let Some(last) = self.tokens.last() {
                             if !matches!(
@@ -204,32 +210,32 @@ impl<'a> Lexer<'a> {
                     self.lex_ident_or_keyword();
                 }
                 b'(' => {
-                    self.paren_depth += 1;
+                    self.delim_stack.push(b')');
                     self.push(TokenKind::LParen, self.pos, self.pos + 1);
                     self.pos += 1;
                 }
                 b')' => {
-                    self.paren_depth = self.paren_depth.saturating_sub(1);
+                    self.close_delim(b')');
                     self.push(TokenKind::RParen, self.pos, self.pos + 1);
                     self.pos += 1;
                 }
                 b'[' => {
-                    self.paren_depth += 1;
+                    self.delim_stack.push(b']');
                     self.push(TokenKind::LBracket, self.pos, self.pos + 1);
                     self.pos += 1;
                 }
                 b']' => {
-                    self.paren_depth = self.paren_depth.saturating_sub(1);
+                    self.close_delim(b']');
                     self.push(TokenKind::RBracket, self.pos, self.pos + 1);
                     self.pos += 1;
                 }
                 b'{' => {
-                    self.paren_depth += 1;
+                    self.delim_stack.push(b'}');
                     self.push(TokenKind::LBrace, self.pos, self.pos + 1);
                     self.pos += 1;
                 }
                 b'}' => {
-                    self.paren_depth = self.paren_depth.saturating_sub(1);
+                    self.close_delim(b'}');
                     self.push(TokenKind::RBrace, self.pos, self.pos + 1);
                     self.pos += 1;
                 }
@@ -390,7 +396,7 @@ impl<'a> Lexer<'a> {
                 }
                 b'\t' => {
                     saw_tab = true;
-                    spaces += 4;
+                    spaces += 4 - (spaces % 4);
                     self.pos += 1;
                 }
                 b'\r' => {
@@ -507,30 +513,55 @@ impl<'a> Lexer<'a> {
                     if !current.is_empty() {
                         parts.push(StrPart::Literal(std::mem::take(&mut current)));
                     }
+                    enum InterpScan {
+                        Interp { brace_depth: usize },
+                        Str,
+                    }
                     let expr_start = self.pos;
-                    let mut depth = 1usize;
-                    while self.pos < self.bytes.len() && depth > 0 {
+                    let mut stack = vec![InterpScan::Interp { brace_depth: 1 }];
+                    while self.pos < self.bytes.len() && !stack.is_empty() {
                         let c = self.advance_char().unwrap();
-                        if c == '{' {
-                            depth += 1;
-                        } else if c == '}' {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        } else if c == '"' {
-                            // skip nested string inside interpolation
-                            while self.pos < self.bytes.len() {
-                                let sc = self.advance_char().unwrap();
-                                if sc == '\\' {
-                                    let _ = self.advance_char();
-                                } else if sc == '"' {
-                                    break;
+                        match stack.last_mut() {
+                            Some(InterpScan::Interp { brace_depth }) => match c {
+                                '#' => {
+                                    while let Some(b) = self.peek() {
+                                        if b == b'\n' {
+                                            break;
+                                        }
+                                        self.pos += 1;
+                                    }
                                 }
-                            }
+                                '"' => {
+                                    stack.push(InterpScan::Str);
+                                }
+                                '{' => {
+                                    *brace_depth += 1;
+                                }
+                                '}' => {
+                                    if *brace_depth <= 1 {
+                                        stack.pop();
+                                    } else {
+                                        *brace_depth -= 1;
+                                    }
+                                }
+                                _ => {}
+                            },
+                            Some(InterpScan::Str) => match c {
+                                '\\' => {
+                                    let _ = self.advance_char();
+                                }
+                                '"' => {
+                                    stack.pop();
+                                }
+                                '{' => {
+                                    stack.push(InterpScan::Interp { brace_depth: 1 });
+                                }
+                                _ => {}
+                            },
+                            None => break,
                         }
                     }
-                    if depth != 0 {
+                    if !stack.is_empty() {
                         self.diagnostics.push(Diagnostic::error(
                             "E0104",
                             "Unterminated string interpolation",
@@ -599,22 +630,26 @@ impl<'a> Lexer<'a> {
         }
 
         if self.peek() == Some(b'.') {
-            if let Some(next) = self.peek_at(1) {
-                if next.is_ascii_digit() {
-                    is_float = true;
-                    self.pos += 1;
-                    while let Some(b) = self.peek() {
-                        if b.is_ascii_digit() || b == b'_' {
-                            self.pos += 1;
-                        } else {
-                            break;
-                        }
+            let is_float_start = match self.peek_at(1) {
+                Some(next) if next.is_ascii_digit() => true,
+                Some(b'_') => self.peek_at(2).map(|b| b.is_ascii_digit()).unwrap_or(false),
+                _ => false,
+            };
+            if is_float_start {
+                is_float = true;
+                self.pos += 1;
+                while let Some(b) = self.peek() {
+                    if b.is_ascii_digit() || b == b'_' {
+                        self.pos += 1;
+                    } else {
+                        break;
                     }
                 }
             }
         }
 
         let raw = &self.src[start..self.pos];
+        let bad_underscores = has_invalid_underscores(raw);
         let clean = raw.replace('_', "");
 
         // Check for duration suffix on integer literals: ms, s, m
@@ -650,11 +685,22 @@ impl<'a> Lexer<'a> {
 
             if let Some((suf, mul)) = suffix {
                 self.pos += suf.len();
-                match clean.parse::<u64>() {
-                    Ok(v) => {
-                        self.push(TokenKind::Duration(v.saturating_mul(mul)), start, self.pos);
+                if bad_underscores {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0105",
+                        format!("Invalid duration literal '{raw}{suf}'"),
+                        &self.file,
+                        Span::new(self.abs(start), self.abs(self.pos)),
+                        "Underscores may only appear between digits.",
+                        "Remove leading, trailing, or consecutive '_' separators.",
+                    ));
+                    return;
+                }
+                match clean.parse::<u64>().ok().and_then(|v| v.checked_mul(mul)) {
+                    Some(ms) => {
+                        self.push(TokenKind::Duration(ms), start, self.pos);
                     }
-                    Err(_) => {
+                    None => {
                         self.diagnostics.push(Diagnostic::error(
                             "E0105",
                             format!("Invalid duration literal '{raw}{suf}'"),
@@ -667,6 +713,19 @@ impl<'a> Lexer<'a> {
                 }
                 return;
             }
+        }
+
+        if bad_underscores {
+            let kind_name = if is_float { "float" } else { "integer" };
+            self.diagnostics.push(Diagnostic::error(
+                "E0105",
+                format!("Invalid {kind_name} literal '{raw}'"),
+                &self.file,
+                Span::new(self.abs(start), self.abs(self.pos)),
+                "Underscores may only appear between digits.",
+                "Remove leading, trailing, or consecutive '_' separators.",
+            ));
+            return;
         }
 
         if is_float {
@@ -742,5 +801,71 @@ impl<'a> Lexer<'a> {
             other => TokenKind::Ident(other.to_string()),
         };
         self.push(kind, start, self.pos);
+    }
+}
+
+fn has_invalid_underscores(raw: &str) -> bool {
+    raw.split('.').any(|part| {
+        part.starts_with('_') || part.ends_with('_') || part.contains("__")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_duration_overflow() {
+        let (_, diags) = tokenize("x = 18446744073709551615s", "t.vd");
+        assert!(diags.iter().any(|d| d.code == "E0105"), "got {diags:?}");
+
+        let (_, diags2) = tokenize("x = 999999999999999999m", "t.vd");
+        assert!(diags2.iter().any(|d| d.code == "E0105"), "got {diags2:?}");
+
+        let (toks, ok_diags) = tokenize("x = 2s", "t.vd");
+        assert!(ok_diags.is_empty(), "got {ok_diags:?}");
+        assert!(toks.iter().any(|t| t.kind == TokenKind::Duration(2000)));
+    }
+
+    #[test]
+    fn rejects_invalid_numeric_underscores() {
+        for bad in ["1_", "1__2", "1._5", "1_.5", "1.5_", "1.5__0", "1_s"] {
+            let (_, diags) = tokenize(bad, "t.vd");
+            assert!(
+                diags.iter().any(|d| d.code == "E0105"),
+                "expected E0105 for '{bad}', got {diags:?}"
+            );
+        }
+        let (toks, diags) = tokenize("1_000 + 2_0.5_0", "t.vd");
+        assert!(diags.is_empty(), "got {diags:?}");
+        assert!(toks.iter().any(|t| t.kind == TokenKind::Int(1000)));
+        assert!(toks.iter().any(|t| t.kind == TokenKind::Float(20.5)));
+    }
+
+    #[test]
+    fn handles_nested_interpolations_and_comments() {
+        let src = r#"s = "{ "a { "b" }" }""#;
+        let (toks, diags) = tokenize(src, "t.vd");
+        assert!(diags.is_empty(), "got {diags:?}");
+        assert!(toks.iter().any(|t| matches!(t.kind, TokenKind::FStr(_))));
+
+        let comment_src = "s = \"{\n    1 # } ignored\n}\"";
+        let (toks2, diags2) = tokenize(comment_src, "t.vd");
+        assert!(diags2.is_empty(), "got {diags2:?}");
+        assert!(toks2.iter().any(|t| matches!(t.kind, TokenKind::FStr(_))));
+    }
+
+    #[test]
+    fn tab_stop_width_matches_4_columns() {
+        let src = "fn f():\n  \tvar x = 1\n    return x\n";
+        let (_, diags) = tokenize(src, "t.vd");
+        assert!(!diags.iter().any(|d| d.code == "E0101"), "unexpected E0101: {diags:?}");
+    }
+
+    #[test]
+    fn delim_stack_recovers_from_mismatched_closers() {
+        let src = "x = (1 + [2\n)\ny = 3\n";
+        let (toks, _) = tokenize(src, "t.vd");
+        assert!(toks.iter().any(|t| t.kind == TokenKind::Newline));
     }
 }

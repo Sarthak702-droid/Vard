@@ -5,7 +5,7 @@ set -eu
 # Installs the `vard` binary into ~/.vard/bin/vard, verifies SHA-256, and updates PATH.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/v0.1.0/install.sh | sh
 #   sh install.sh --version v0.1.0
 #   sh install.sh --from-source
 #   sh install.sh --uninstall
@@ -89,7 +89,17 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ "$UNINSTALL" -eq 1 ]; then
+if ! printf '%s' "$REPO" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+  echo "error: Invalid repository slug '$REPO' (expected owner/repo)." >&2
+  exit 1
+fi
+
+if [ "$VERSION" != "latest" ] && ! printf '%s' "$VERSION" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+  echo "error: Invalid version '$VERSION' (expected 'latest' or semver like v0.1.0)." >&2
+  exit 1
+fi
+
+if [ "$UNINSTALL" = "1" ]; then
   if [ -e "$BIN_DIR/vard" ]; then
     rm -f "$BIN_DIR/vard"
     echo "Removed $BIN_DIR/vard"
@@ -107,9 +117,23 @@ fetch_file() {
   _out="$2"
   _max_bytes="${3:-104857600}"
   if command -v curl >/dev/null 2>&1; then
-    curl --proto "=https" --tlsv1.2 --max-filesize "$_max_bytes" -fsSL --retry 2 "$_url" -o "$_out"
+    curl --proto "=https" --proto-redir "=https" --tlsv1.2 --max-filesize "$_max_bytes" -fsSL --retry 2 "$_url" -o "$_out"
   elif command -v wget >/dev/null 2>&1; then
-    wget --https-only -qO "$_out" "$_url"
+    _limit=$((_max_bytes + 1))
+    _wget_status="$_out.wget_status"
+    (wget --https-only -qO- "$_url" && echo 0 > "$_wget_status" || echo $? > "$_wget_status") | head -c "$_limit" > "$_out"
+    _actual_bytes="$(wc -c < "$_out" | tr -d '[:space:]')"
+    if [ "$_actual_bytes" -gt "$_max_bytes" ]; then
+      rm -f "$_out" "$_wget_status"
+      echo "error: Download exceeded maximum allowed size ($_max_bytes bytes): $_url" >&2
+      return 1
+    fi
+    _rc="$(cat "$_wget_status" 2>/dev/null || echo 1)"
+    rm -f "$_wget_status"
+    if [ "$_rc" != "0" ] || [ "$_actual_bytes" -eq 0 ]; then
+      rm -f "$_out"
+      return 1
+    fi
   else
     echo "error: Either curl or wget is required to download Vard." >&2
     return 1
@@ -241,15 +265,19 @@ else
     fi
     echo "Verified SHA-256 checksum."
 
-    # Reject unsafe tar paths (absolute paths or parent traversal) before extracting
+    # Reject unsafe tar paths (absolute paths or parent traversal) and symlink/hardlink entries before extracting
     if tar -tzf "$TMP_ARCHIVE" | grep -Eq '(^/|\.\./|/\.\.$|^\.\.$)'; then
       echo "error: Refusing to extract archive $ARCHIVE_NAME containing unsafe path entries." >&2
+      exit 1
+    fi
+    if tar -tvzf "$TMP_ARCHIVE" | grep -Eq '^[lh]'; then
+      echo "error: Refusing to extract archive $ARCHIVE_NAME containing symlink or hardlink entries." >&2
       exit 1
     fi
 
     TMP_EXTRACT="$TMP_DIR/extract"
     mkdir -p "$TMP_EXTRACT"
-    tar -xzf "$TMP_ARCHIVE" -C "$TMP_EXTRACT"
+    tar --no-same-owner --no-same-permissions -xzf "$TMP_ARCHIVE" -C "$TMP_EXTRACT"
 
     EXTRACTED_BIN="$(find "$TMP_EXTRACT" -type f -name vard | head -n 1)"
     if [ -z "$EXTRACTED_BIN" ] || [ ! -f "$EXTRACTED_BIN" ] || [ -L "$EXTRACTED_BIN" ]; then
@@ -268,10 +296,11 @@ else
   fi
 fi
 
-# Update shell PATH idempotently
+# Update shell PATH idempotently with proper shell escaping
 SHELL_NAME="$(basename "${SHELL:-sh}")"
 PROFILE="$HOME/.profile"
-PROFILE_LINE="export PATH=\"$BIN_DIR:\$PATH\""
+BIN_DIR_SH_ESCAPED="'$(printf '%s' "$BIN_DIR" | sed "s/'/'\\\\''/g")'"
+PROFILE_LINE="export PATH=$BIN_DIR_SH_ESCAPED:\$PATH"
 
 case "$SHELL_NAME" in
   zsh)
@@ -286,15 +315,16 @@ case "$SHELL_NAME" in
     ;;
   fish)
     PROFILE="$HOME/.config/fish/config.fish"
-    PROFILE_LINE="fish_add_path \"$BIN_DIR\""
+    BIN_DIR_FISH_ESCAPED="'$(printf '%s' "$BIN_DIR" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g")'"
+    PROFILE_LINE="fish_add_path $BIN_DIR_FISH_ESCAPED"
     ;;
 esac
 
-if [ "$NO_MODIFY_PATH" -eq 0 ]; then
+if [ "$NO_MODIFY_PATH" = "0" ]; then
   if [ "$SHELL_NAME" = "fish" ]; then
     mkdir -p "$(dirname "$PROFILE")"
   fi
-  if ! grep -Fq "$BIN_DIR" "$PROFILE" 2>/dev/null; then
+  if ! grep -Fxq "$PROFILE_LINE" "$PROFILE" 2>/dev/null; then
     printf '\n%s\n' "$PROFILE_LINE" >> "$PROFILE"
     echo "Added $BIN_DIR to PATH in $PROFILE"
   fi

@@ -5,4 +5,4 @@ vard_version = "0.1.0"
 entry = "01_hello.vd"
 
 [capabilities]
-allow = ["net", "files.read", "env"]
+allow = ["net:api.github.com", "net:api.exchange.internal", "files.read:.", "env"]

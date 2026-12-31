@@ -2,6 +2,7 @@
 name = "vard"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.80"
 description = "Zero-trust, fault-isolated programming language with compile-time capabilities and isolated Cells."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Sarthak702-droid/Vard"
@@ -36,3 +37,9 @@ ureq = { version = "2.12", default-features = true }
 [dev-dependencies]
 insta = { version = "1.42", features = ["json", "yaml"] }
 tempfile = "3.14"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+overflow-checks = true

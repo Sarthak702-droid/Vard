@@ -6,7 +6,7 @@ fn read_hostname() -> Text needs env:
 fn inspect_manifest(path: Text) -> Bool needs files.read:
     files.exists(path)
 
-fn main():
+fn main() needs env, files.read:
     host_task = cell allow [env], timeout 1s:
         read_hostname()
 

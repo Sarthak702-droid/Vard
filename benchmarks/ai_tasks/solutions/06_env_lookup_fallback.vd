@@ -1,7 +1,7 @@
 fn get_api_url() -> Text needs env:
     env.get("API_URL") or "http://localhost:8080"
 
-fn main():
+fn main() needs env:
     task = cell allow [env], timeout 1s:
         get_api_url()
     when task:

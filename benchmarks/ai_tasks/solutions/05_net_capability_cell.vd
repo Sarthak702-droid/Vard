@@ -2,7 +2,7 @@ fn fetch_rate(currency: Text) -> Float needs net:
     res = net.get("https://api.exchange.internal/v1/{currency}")
     res.json.get_float("rate")
 
-fn main():
+fn main() needs net:
     task = cell allow [net], timeout 2s, retry 2:
         fetch_rate("EUR")
     when task:

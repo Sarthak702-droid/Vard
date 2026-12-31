@@ -34,6 +34,30 @@ jobs:
           sh -n install.sh
           sh -n playground/build_wasm.sh
           python3 -m py_compile packaging/render_manifests.py
+      - name: Smoke-test packaging/render_manifests.py (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          DUMMY_SUM="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          cat > "$TMP_DIR/SHA256SUMS" <<EOF
+          $DUMMY_SUM  vard-aarch64-apple-darwin.tar.gz
+          $DUMMY_SUM  vard-x86_64-apple-darwin.tar.gz
+          $DUMMY_SUM  vard-aarch64-unknown-linux-musl.tar.gz
+          $DUMMY_SUM  vard-x86_64-unknown-linux-musl.tar.gz
+          $DUMMY_SUM  vard-x86_64-pc-windows-msvc.zip
+          EOF
+          python3 packaging/render_manifests.py \
+            --version v0.1.0 \
+            --repo Sarthak702-droid/Vard \
+            --checksums "$TMP_DIR/SHA256SUMS" \
+            --out-dir "$TMP_DIR/out"
+          test -s "$TMP_DIR/out/vard.rb"
+          test -s "$TMP_DIR/out/VardLang.Vard.yaml"
+          test -s "$TMP_DIR/out/vard.json"
+          grep -q 'version "0.1.0"' "$TMP_DIR/out/vard.rb"
+          grep -q 'PackageVersion: 0.1.0' "$TMP_DIR/out/VardLang.Vard.yaml"
+          python3 -m json.tool "$TMP_DIR/out/vard.json" >/dev/null
       - name: Validate PowerShell installer syntax (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -102,7 +126,6 @@ jobs:
         continue-on-error: true
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        continue-on-error: true
         run: cargo clippy --all-targets --locked
       - name: Check Vard example formatting
         continue-on-error: true
@@ -127,4 +150,6 @@ jobs:
           node editor/vscode/test/extension.test.js
       - name: Package .vsix
         working-directory: editor/vscode
-        run: npx --yes @vscode/vsce package --no-dependencies --out vard-lang.vsix
+        env:
+          npm_config_ignore_scripts: "true"
+        run: npx --yes @vscode/vsce@3.2.2 package --no-dependencies --out vard-lang.vsix

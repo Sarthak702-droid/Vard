@@ -16,7 +16,9 @@ pub fn parse(source: &str, file: &str) -> (Program, Vec<Diagnostic>) {
     (program, diagnostics)
 }
 
-const MAX_PARSE_DEPTH: usize = 128;
+const MAX_PARSE_DEPTH: usize = 64;
+const MAX_CELL_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_CELL_RETRY: u32 = 100;
 
 pub fn parse_tokens(mut tokens: Vec<Token>, file: &str) -> (Program, Vec<Diagnostic>) {
     if tokens.is_empty() {
@@ -160,29 +162,62 @@ impl Parser {
         }
     }
 
+    fn skip_to_matching_dedent(&mut self) {
+        let mut depth = 1usize;
+        while !self.at_eof() && depth > 0 {
+            match self.peek_kind() {
+                TokenKind::Indent => {
+                    depth += 1;
+                    self.advance();
+                }
+                TokenKind::Dedent => {
+                    depth -= 1;
+                    self.advance();
+                }
+                _ => {
+                    self.advance();
+                }
+            }
+        }
+    }
+
+    fn recover_in_block(&mut self) {
+        self.synchronize_line();
+        self.skip_newlines();
+        if matches!(self.peek_kind(), TokenKind::Indent) {
+            self.advance();
+            self.skip_to_matching_dedent();
+        }
+    }
+
+    fn ended_with_dedent(&self) -> bool {
+        self.pos > 0 && matches!(self.tokens[self.pos - 1].kind, TokenKind::Dedent)
+    }
+
     fn parse_program(&mut self) -> Program {
         let mut items = Vec::new();
         self.skip_newlines();
         while !self.at_eof() {
+            let start_pos = self.pos;
             match self.peek_kind() {
                 TokenKind::Fn => {
                     if let Some(decl) = self.parse_fn_decl() {
                         items.push(Item::FnDecl(decl));
-                    } else {
+                    } else if self.pos == start_pos || !self.ended_with_dedent() {
                         self.synchronize_line();
                     }
                 }
                 TokenKind::Record => {
                     if let Some(decl) = self.parse_record_decl() {
                         items.push(Item::RecordDecl(decl));
-                    } else {
+                    } else if self.pos == start_pos || !self.ended_with_dedent() {
                         self.synchronize_line();
                     }
                 }
                 TokenKind::Choice => {
                     if let Some(decl) = self.parse_choice_decl() {
                         items.push(Item::ChoiceDecl(decl));
-                    } else {
+                    } else if self.pos == start_pos || !self.ended_with_dedent() {
                         self.synchronize_line();
                     }
                 }
@@ -217,7 +252,7 @@ impl Parser {
                 _ => {
                     if let Some(stmt) = self.parse_stmt() {
                         items.push(Item::Stmt(stmt));
-                    } else {
+                    } else if self.pos == start_pos || !self.ended_with_dedent() {
                         self.synchronize_line();
                     }
                 }
@@ -422,17 +457,45 @@ impl Parser {
         self.advance(); // INDENT
 
         let mut fields = Vec::new();
+        let mut had_error = false;
         self.skip_newlines();
         while !matches!(self.peek_kind(), TokenKind::Dedent | TokenKind::Eof) {
-            let (fname, fspan) = self.expect_ident("field name")?;
-            self.expect(&TokenKind::Colon, "':'")?;
-            let ty = self.parse_type_expr()?;
-            let end = self.prev_span();
-            fields.push(FieldDecl {
-                name: fname,
-                type_ann: ty,
-                span: fspan.join(end),
-            });
+            let entry = (|| -> Option<FieldDecl> {
+                let (fname, fspan) = self.expect_ident("field name")?;
+                self.expect(&TokenKind::Colon, "':'")?;
+                let ty = self.parse_type_expr()?;
+                let end = self.prev_span();
+                if !matches!(
+                    self.peek_kind(),
+                    TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
+                ) {
+                    let tok = self.peek().clone();
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0204",
+                        "Expected newline after record field",
+                        &self.file,
+                        tok.span,
+                        format!(
+                            "Found {} on the same line as a field declaration.",
+                            describe_token(&tok.kind)
+                        ),
+                        "Place each record field on its own line.",
+                    ));
+                    return None;
+                }
+                Some(FieldDecl {
+                    name: fname,
+                    type_ann: ty,
+                    span: fspan.join(end),
+                })
+            })();
+            match entry {
+                Some(field) => fields.push(field),
+                None => {
+                    had_error = true;
+                    self.recover_in_block();
+                }
+            }
             self.skip_newlines();
         }
         let end = if matches!(self.peek_kind(), TokenKind::Dedent) {
@@ -441,6 +504,9 @@ impl Parser {
             self.prev_span()
         };
 
+        if had_error {
+            return None;
+        }
         Some(RecordDecl {
             name,
             fields,
@@ -468,41 +534,69 @@ impl Parser {
         self.advance(); // INDENT
 
         let mut variants = Vec::new();
+        let mut had_error = false;
         self.skip_newlines();
         while !matches!(self.peek_kind(), TokenKind::Dedent | TokenKind::Eof) {
-            let (vname, vspan) = self.expect_ident("variant name")?;
-            let mut fields = Vec::new();
-            if matches!(self.peek_kind(), TokenKind::LParen) {
-                self.advance();
-                if !matches!(self.peek_kind(), TokenKind::RParen) {
-                    loop {
-                        let (fname, fspan) = self.expect_ident("variant field name")?;
-                        self.expect(&TokenKind::Colon, "':'")?;
-                        let ty = self.parse_type_expr()?;
-                        let fend = self.prev_span();
-                        fields.push(FieldDecl {
-                            name: fname,
-                            type_ann: ty,
-                            span: fspan.join(fend),
-                        });
-                        if matches!(self.peek_kind(), TokenKind::Comma) {
-                            self.advance();
-                            if matches!(self.peek_kind(), TokenKind::RParen) {
+            let entry = (|| -> Option<VariantDecl> {
+                let (vname, vspan) = self.expect_ident("variant name")?;
+                let mut fields = Vec::new();
+                if matches!(self.peek_kind(), TokenKind::LParen) {
+                    self.advance();
+                    if !matches!(self.peek_kind(), TokenKind::RParen) {
+                        loop {
+                            let (fname, fspan) = self.expect_ident("variant field name")?;
+                            self.expect(&TokenKind::Colon, "':'")?;
+                            let ty = self.parse_type_expr()?;
+                            let fend = self.prev_span();
+                            fields.push(FieldDecl {
+                                name: fname,
+                                type_ann: ty,
+                                span: fspan.join(fend),
+                            });
+                            if matches!(self.peek_kind(), TokenKind::Comma) {
+                                self.advance();
+                                if matches!(self.peek_kind(), TokenKind::RParen) {
+                                    break;
+                                }
+                            } else {
                                 break;
                             }
-                        } else {
-                            break;
                         }
                     }
+                    self.expect(&TokenKind::RParen, "')'")?;
                 }
-                self.expect(&TokenKind::RParen, "')'")?;
+                let vend = self.prev_span();
+                if !matches!(
+                    self.peek_kind(),
+                    TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
+                ) {
+                    let tok = self.peek().clone();
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0204",
+                        "Expected newline after choice variant",
+                        &self.file,
+                        tok.span,
+                        format!(
+                            "Found {} on the same line as a variant declaration.",
+                            describe_token(&tok.kind)
+                        ),
+                        "Place each choice variant on its own line.",
+                    ));
+                    return None;
+                }
+                Some(VariantDecl {
+                    name: vname,
+                    fields,
+                    span: vspan.join(vend),
+                })
+            })();
+            match entry {
+                Some(variant) => variants.push(variant),
+                None => {
+                    had_error = true;
+                    self.recover_in_block();
+                }
             }
-            let vend = self.prev_span();
-            variants.push(VariantDecl {
-                name: vname,
-                fields,
-                span: vspan.join(vend),
-            });
             self.skip_newlines();
         }
         let end = if matches!(self.peek_kind(), TokenKind::Dedent) {
@@ -511,6 +605,9 @@ impl Parser {
             self.prev_span()
         };
 
+        if had_error {
+            return None;
+        }
         Some(ChoiceDecl {
             name,
             variants,
@@ -519,9 +616,13 @@ impl Parser {
     }
 
     fn parse_type_expr(&mut self) -> Option<TypeExpr> {
+        self.with_depth(|p| p.parse_type_expr_inner())
+    }
+
+    fn parse_type_expr_inner(&mut self) -> Option<TypeExpr> {
         let (name, _) = self.expect_ident("type name")?;
         let mut ty = if matches!(self.peek_kind(), TokenKind::LBracket) {
-            self.advance();
+            let lbr = self.advance().span;
             let mut args = Vec::new();
             if !matches!(self.peek_kind(), TokenKind::RBracket) {
                 loop {
@@ -533,7 +634,18 @@ impl Parser {
                     }
                 }
             }
-            self.expect(&TokenKind::RBracket, "']'")?;
+            let rbr = self.expect(&TokenKind::RBracket, "']'")?;
+            if args.is_empty() {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0201",
+                    format!("Type '{name}' requires at least one type argument"),
+                    &self.file,
+                    lbr.join(rbr.span),
+                    "Empty generic argument list '[]' is not allowed.",
+                    format!("Provide type arguments, e.g. '{name}[Text]'."),
+                ));
+                return None;
+            }
             TypeExpr::Generic(name, args)
         } else {
             TypeExpr::Named(name)
@@ -570,9 +682,10 @@ impl Parser {
             let mut stmts = Vec::new();
             self.skip_newlines();
             while !matches!(self.peek_kind(), TokenKind::Dedent | TokenKind::Eof) {
+                let start_pos = self.pos;
                 if let Some(stmt) = self.parse_stmt() {
                     stmts.push(stmt);
-                } else {
+                } else if self.pos == start_pos || !self.ended_with_dedent() {
                     self.synchronize_line();
                 }
                 self.skip_newlines();
@@ -785,7 +898,7 @@ impl Parser {
     }
 
     fn parse_expr_inner(&mut self, min_bp: u8) -> Option<Expr> {
-        let mut left = self.parse_prefix()?;
+        let mut left = self.parse_prefix(min_bp)?;
 
         loop {
             // Postfix operators
@@ -885,11 +998,11 @@ impl Parser {
         Some(left)
     }
 
-    fn parse_prefix(&mut self) -> Option<Expr> {
-        self.with_depth(|p| p.parse_prefix_inner())
+    fn parse_prefix(&mut self, min_bp: u8) -> Option<Expr> {
+        self.parse_prefix_inner(min_bp)
     }
 
-    fn parse_prefix_inner(&mut self) -> Option<Expr> {
+    fn parse_prefix_inner(&mut self, min_bp: u8) -> Option<Expr> {
         let tok = self.peek().clone();
         match tok.kind {
             TokenKind::Int(v) => {
@@ -908,10 +1021,23 @@ impl Parser {
             }
             TokenKind::Duration(ms) => {
                 self.advance();
-                Some(Expr {
-                    kind: ExprKind::Int(ms as i64),
-                    span: tok.span,
-                })
+                match i64::try_from(ms) {
+                    Ok(v) => Some(Expr {
+                        kind: ExprKind::Int(v),
+                        span: tok.span,
+                    }),
+                    Err(_) => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0201",
+                            format!("Duration literal '{ms}ms' exceeds signed 64-bit integer range"),
+                            &self.file,
+                            tok.span,
+                            "Duration expressions must fit in a signed 64-bit integer (Int).",
+                            "Use a smaller duration literal.",
+                        ));
+                        None
+                    }
+                }
             }
             TokenKind::Bool(v) => {
                 self.advance();
@@ -949,9 +1075,24 @@ impl Parser {
                                 pos: 0,
                                 file: self.file.clone(),
                                 diagnostics: Vec::new(),
-                                depth: self.depth + 1,
+                                depth: self.depth,
                             };
                             if let Some(expr) = sub_parser.parse_expr(0) {
+                                sub_parser.skip_newlines();
+                                if !sub_parser.at_eof() {
+                                    let extra = sub_parser.peek().clone();
+                                    sub_parser.diagnostics.push(Diagnostic::error(
+                                        "E0201",
+                                        "Unexpected token in string interpolation",
+                                        &self.file,
+                                        extra.span,
+                                        format!(
+                                            "Found {} after interpolation expression.",
+                                            describe_token(&extra.kind)
+                                        ),
+                                        "Each '{...}' interpolation must contain a single expression.",
+                                    ));
+                                }
                                 interp.push(InterpPart::Expr(expr));
                             }
                             self.diagnostics.append(&mut sub_parser.diagnostics);
@@ -983,6 +1124,17 @@ impl Parser {
                 })
             }
             TokenKind::Not => {
+                if min_bp > 5 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0201",
+                        "Unexpected 'not' in higher-precedence expression",
+                        &self.file,
+                        tok.span,
+                        "'not' has lower precedence than unary '-' and comparison/arithmetic operators.",
+                        "Wrap 'not ...' in parentheses, e.g. 'a == (not b)'.",
+                    ));
+                    return None;
+                }
                 self.advance();
                 let expr = self.parse_expr(5)?;
                 let span = tok.span.join(expr.span);
@@ -1067,7 +1219,7 @@ impl Parser {
     }
 
     fn parse_when_expr(&mut self) -> Option<Expr> {
-        self.with_depth(|p| p.parse_when_expr_inner())
+        self.parse_when_expr_inner()
     }
 
     fn parse_when_expr_inner(&mut self) -> Option<Expr> {
@@ -1091,18 +1243,48 @@ impl Parser {
         self.advance(); // INDENT
 
         let mut arms = Vec::new();
+        let mut had_error = false;
         self.skip_newlines();
         while !matches!(self.peek_kind(), TokenKind::Dedent | TokenKind::Eof) {
-            let arm_start = self.peek().span;
-            let pattern = self.parse_pattern()?;
-            self.expect(&TokenKind::Colon, "':'")?;
-            let body = self.parse_block()?;
-            let arm_end = body.last().map(|s| s.span).unwrap_or(arm_start);
-            arms.push(WhenArm {
-                pattern,
-                body,
-                span: arm_start.join(arm_end),
-            });
+            let entry = (|| -> Option<WhenArm> {
+                let arm_start = self.peek().span;
+                let pattern = self.parse_pattern()?;
+                self.expect(&TokenKind::Colon, "':'")?;
+                let body = self.parse_block()?;
+                let arm_end = body.last().map(|s| s.span).unwrap_or(arm_start);
+                if !self.ended_with_dedent()
+                    && !matches!(
+                        self.peek_kind(),
+                        TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof
+                    )
+                {
+                    let tok = self.peek().clone();
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0201",
+                        "Expected newline after 'when' arm",
+                        &self.file,
+                        tok.span,
+                        format!(
+                            "Found {} on the same line as a 'when' arm.",
+                            describe_token(&tok.kind)
+                        ),
+                        "Place each 'when' arm on its own line.",
+                    ));
+                    return None;
+                }
+                Some(WhenArm {
+                    pattern,
+                    body,
+                    span: arm_start.join(arm_end),
+                })
+            })();
+            match entry {
+                Some(arm) => arms.push(arm),
+                None => {
+                    had_error = true;
+                    self.recover_in_block();
+                }
+            }
             self.skip_newlines();
         }
         let end = if matches!(self.peek_kind(), TokenKind::Dedent) {
@@ -1111,6 +1293,9 @@ impl Parser {
             self.prev_span()
         };
 
+        if had_error {
+            return None;
+        }
         Some(Expr {
             kind: ExprKind::When {
                 subject: Box::new(subject),
@@ -1150,6 +1335,50 @@ impl Parser {
                     kind: PatternKind::Float(v),
                     span: tok.span,
                 })
+            }
+            TokenKind::Minus => {
+                let minus_tok = self.advance();
+                match self.peek_kind().clone() {
+                    TokenKind::Int(v) => {
+                        let num_tok = self.advance();
+                        match v.checked_neg() {
+                            Some(neg) => Some(Pattern {
+                                kind: PatternKind::Int(neg),
+                                span: minus_tok.span.join(num_tok.span),
+                            }),
+                            None => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0203",
+                                    "Negative integer pattern overflows signed 64-bit range",
+                                    &self.file,
+                                    minus_tok.span.join(num_tok.span),
+                                    "Integer patterns must fit in signed 64-bit range.",
+                                    "Use a smaller integer value.",
+                                ));
+                                None
+                            }
+                        }
+                    }
+                    TokenKind::Float(v) => {
+                        let num_tok = self.advance();
+                        Some(Pattern {
+                            kind: PatternKind::Float(-v),
+                            span: minus_tok.span.join(num_tok.span),
+                        })
+                    }
+                    _ => {
+                        let next = self.peek().clone();
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0203",
+                            "Expected numeric literal after '-' in pattern",
+                            &self.file,
+                            next.span,
+                            format!("Found {} after '-'.", describe_token(&next.kind)),
+                            "Use a negative integer or float literal such as '-1' or '-0.5'.",
+                        ));
+                        None
+                    }
+                }
             }
             TokenKind::Str(s) => {
                 self.advance();
@@ -1219,7 +1448,7 @@ impl Parser {
     }
 
     fn parse_cell_expr(&mut self) -> Option<Expr> {
-        self.with_depth(|p| p.parse_cell_expr_inner())
+        self.parse_cell_expr_inner()
     }
 
     fn parse_cell_expr_inner(&mut self) -> Option<Expr> {
@@ -1232,8 +1461,37 @@ impl Parser {
         let mut seen_timeout = false;
         let mut seen_retry = false;
         let mut seen_fuel = false;
+        let mut has_clause = false;
 
         while !matches!(self.peek_kind(), TokenKind::Colon | TokenKind::Eof) {
+            if has_clause {
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.advance();
+                    if matches!(self.peek_kind(), TokenKind::Colon | TokenKind::Eof) {
+                        let comma_span = self.prev_span();
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0205",
+                            "Trailing comma in 'cell' header",
+                            &self.file,
+                            comma_span,
+                            "Remove the trailing comma before ':'.",
+                            "Write e.g. `cell allow [net], timeout 2s:`.",
+                        ));
+                        return None;
+                    }
+                } else {
+                    let tok = self.peek().clone();
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0205",
+                        "Expected ',' between 'cell' header clauses",
+                        &self.file,
+                        tok.span,
+                        format!("Found {} where ',' or ':' was expected.", describe_token(&tok.kind)),
+                        "Separate cell clauses with commas, e.g. `cell allow [net], timeout 2s:`.",
+                    ));
+                    return None;
+                }
+            }
             match self.peek_kind() {
                 TokenKind::Allow => {
                     let kw = self.advance().span;
@@ -1266,13 +1524,37 @@ impl Parser {
                     }
                     seen_timeout = true;
                     match self.peek_kind().clone() {
-                        TokenKind::Duration(ms) if ms > 0 => {
+                        TokenKind::Duration(ms) if ms > 0 && ms <= MAX_CELL_TIMEOUT_MS => {
                             self.advance();
                             timeout_ms = Some(ms);
                         }
-                        TokenKind::Int(ms) if ms > 0 => {
+                        TokenKind::Int(ms) if ms > 0 && (ms as u64) <= MAX_CELL_TIMEOUT_MS => {
                             self.advance();
                             timeout_ms = Some(ms as u64);
+                        }
+                        TokenKind::Duration(ms) if ms > MAX_CELL_TIMEOUT_MS => {
+                            let tok = self.peek().clone();
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0205",
+                                "Cell timeout exceeds maximum allowed duration",
+                                &self.file,
+                                tok.span,
+                                format!("Timeout must be at most {MAX_CELL_TIMEOUT_MS}ms (24h)."),
+                                "Use a smaller timeout such as `timeout 30s` or `timeout 5m`.",
+                            ));
+                            return None;
+                        }
+                        TokenKind::Int(ms) if ms > 0 => {
+                            let tok = self.peek().clone();
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0205",
+                                "Cell timeout exceeds maximum allowed duration",
+                                &self.file,
+                                tok.span,
+                                format!("Timeout must be at most {MAX_CELL_TIMEOUT_MS}ms (24h)."),
+                                "Use a smaller timeout such as `timeout 30s` or `timeout 5m`.",
+                            ));
+                            return None;
                         }
                         _ => {
                             let tok = self.peek().clone();
@@ -1304,8 +1586,24 @@ impl Parser {
                     seen_retry = true;
                     match self.peek_kind().clone() {
                         TokenKind::Int(n) if n >= 0 => {
-                            self.advance();
-                            retry = n as u32;
+                            let tok = self.peek().clone();
+                            match u32::try_from(n) {
+                                Ok(r) if r <= MAX_CELL_RETRY => {
+                                    self.advance();
+                                    retry = r;
+                                }
+                                _ => {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0205",
+                                        format!("Cell retry count exceeds maximum ({MAX_CELL_RETRY})"),
+                                        &self.file,
+                                        tok.span,
+                                        format!("Retry must be between 0 and {MAX_CELL_RETRY}."),
+                                        "Specify a smaller retry count such as `retry 3`.",
+                                    ));
+                                    return None;
+                                }
+                            }
                         }
                         _ => {
                             let tok = self.peek().clone();
@@ -1354,9 +1652,6 @@ impl Parser {
                         }
                     }
                 }
-                TokenKind::Comma => {
-                    self.advance();
-                }
                 _ => {
                     let tok = self.peek().clone();
                     self.diagnostics.push(Diagnostic::error(
@@ -1370,6 +1665,7 @@ impl Parser {
                     return None;
                 }
             }
+            has_clause = true;
         }
 
         self.expect(&TokenKind::Colon, "':'")?;
@@ -1430,4 +1726,150 @@ fn describe_token(kind: &TokenKind) -> String {
 /// Helper to tokenize a source string directly (re-exported for snapshot tests).
 pub fn lex_for_snapshot(source: &str) -> Vec<Token> {
     tokenize(source, "snapshot.vd").0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_duration_expr_overflow_and_cell_bounds() {
+        // Duration > i64::MAX as expression
+        let (_, diags) = parse("x = 9223372036854775808ms\n", "t.vd");
+        assert!(diags.iter().any(|d| d.code == "E0201"), "got {diags:?}");
+
+        // Cell retry overflow (4294967296 would truncate to 0 with `as u32`)
+        let (_, diags2) = parse("x = cell retry 4294967296:\n    1\n", "t.vd");
+        assert!(diags2.iter().any(|d| d.code == "E0205"), "got {diags2:?}");
+
+        // Cell retry > MAX_CELL_RETRY
+        let (_, diags3) = parse("x = cell retry 101:\n    1\n", "t.vd");
+        assert!(diags3.iter().any(|d| d.code == "E0205"), "got {diags3:?}");
+
+        // Cell timeout > 24h
+        let (_, diags4) = parse("x = cell timeout 1441m:\n    1\n", "t.vd");
+        assert!(diags4.iter().any(|d| d.code == "E0205"), "got {diags4:?}");
+
+        // Valid max boundary
+        let (_, ok_diags) = parse("x = cell timeout 1440m, retry 100:\n    1\n", "t.vd");
+        assert!(ok_diags.is_empty(), "got {ok_diags:?}");
+    }
+
+    #[test]
+    fn deep_type_nesting_returns_error_not_stack_overflow() {
+        let deep = format!("fn f(x: {}Int{}):\n    1\n", "List[".repeat(200), "]".repeat(200));
+        let (_, diags) = parse(&deep, "t.vd");
+        assert!(diags.iter().any(|d| d.code == "E0201"), "got {diags:?}");
+    }
+
+    #[test]
+    fn rejects_trailing_tokens_in_fstr_interpolation() {
+        for bad in [
+            "s = \"{1 2 3}\"\n",
+            "s = \"{x = 1}\"\n",
+        ] {
+            let (_, diags) = parse(bad, "t.vd");
+            assert!(diags.iter().any(|d| d.code == "E0201"), "expected E0201 for {bad}, got {diags:?}");
+        }
+    }
+
+    #[test]
+    fn enforces_not_precedence_and_valid_uses() {
+        for bad in ["x = -not true\n", "x = a == not b\n"] {
+            let (_, diags) = parse(bad, "t.vd");
+            assert!(diags.iter().any(|d| d.code == "E0201"), "expected E0201 for {bad}, got {diags:?}");
+        }
+        for good in [
+            "if not x:\n    1\n",
+            "z = x and not y\n",
+            "z = x or not y\n",
+            "z = a == (not b)\n",
+            "z = not not x\n",
+            "z = not a == b\n",
+        ] {
+            let (_, diags) = parse(good, "t.vd");
+            assert!(diags.is_empty(), "unexpected diagnostics for {good}: {diags:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_generics_and_malformed_cell_headers() {
+        for (src, code) in [
+            ("fn f(x: List[]):\n    1\n", "E0201"),
+            ("x = cell , , :\n    1\n", "E0205"),
+            ("x = cell allow [net] timeout 2s:\n    1\n", "E0205"),
+            ("x = cell allow [net],:\n    1\n", "E0205"),
+        ] {
+            let (_, diags) = parse(src, "t.vd");
+            assert!(diags.iter().any(|d| d.code == code), "expected {code} for {src}, got {diags:?}");
+        }
+    }
+
+    #[test]
+    fn requires_newline_between_fields_variants_and_arms() {
+        let (_, r_diags) = parse("record R:\n    a: Int b: Text\n", "t.vd");
+        assert!(r_diags.iter().any(|d| d.code == "E0204"), "got {r_diags:?}");
+
+        let (_, c_diags) = parse("choice C:\n    A B\n", "t.vd");
+        assert!(c_diags.iter().any(|d| d.code == "E0204"), "got {c_diags:?}");
+
+        let (_, w_diags) = parse("fn f(x: Int) -> Int:\n    when x:\n        1: 10 2: 20\n        _: 0\n", "t.vd");
+        assert!(w_diags.iter().any(|d| d.code == "E0201"), "got {w_diags:?}");
+    }
+
+    #[test]
+    fn supports_negative_numeric_patterns() {
+        let (prog, diags) = parse("fn f(x: Int) -> Text:\n    when x:\n        -1: \"neg\"\n        _: \"other\"\n", "t.vd");
+        assert!(diags.is_empty(), "got {diags:?}");
+        assert_eq!(prog.items.len(), 1);
+    }
+
+    #[test]
+    fn error_recovery_does_not_strand_dedent() {
+        let src = "record R:
+    a: Int
+    b: 123
+    c: Text
+
+fn after() -> Int:
+    return 42
+";
+        let (prog, diags) = parse(src, "t.vd");
+        assert!(!diags.is_empty());
+        assert!(
+            prog.items.iter().any(|i| matches!(i, Item::FnDecl(f) if f.name == "after")),
+            "expected fn after() to parse cleanly after broken record, items={:?}",
+            prog.items
+        );
+
+        let choice_src = "choice C:
+    Ok
+    Bad(123)
+    Done
+
+fn next() -> Int:
+    return 7
+";
+        let (cprog, cdiags) = parse(choice_src, "t.vd");
+        assert!(!cdiags.is_empty());
+        assert!(
+            cprog.items.iter().any(|i| matches!(i, Item::FnDecl(f) if f.name == "next")),
+            "expected fn next() to parse cleanly after broken choice, items={:?}",
+            cprog.items
+        );
+
+        let when_src = "fn f(x: Int) -> Int:
+    r = when x:
+        1: +
+        2: 20
+    return 9
+";
+        let (wprog, wdiags) = parse(when_src, "t.vd");
+        assert!(!wdiags.is_empty());
+        assert!(
+            wprog.items.iter().any(|i| matches!(i, Item::FnDecl(f) if f.name == "f" && f.body.len() == 1)),
+            "expected return 9 after broken when, items={:?}",
+            wprog.items
+        );
+    }
 }

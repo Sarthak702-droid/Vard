@@ -31,18 +31,18 @@
 
 **Vard** is a statically typed, indentation-based programming language built in Rust that brings **compile-time capability security** and **isolated fault domains** directly into the language syntax — delivered as a single fast binary.
 
-Any gated side effect (`net`, `files.read`, `files.write`, `env`) must be declared explicitly in code (`needs` / `allow [...]`), and when a valid `vard.toml` defines a `[capabilities]` section, it must also be permitted there. *(Note: if `vard.toml` is missing, invalid, or omits `[capabilities]`, the manifest policy currently defaults to unrestricted — always include a valid `[capabilities]` section for strict deny-by-default enforcement, and audit any nested `vard.toml` files because discovery stops at the nearest `vard.toml` rather than inheriting/intersecting the root policy — if that nearest file is malformed, discovery stops immediately (without falling back to a root manifest) and uses unrestricted policy.)* Risky work and untrusted plugins run inside lightweight **Cells** with zero shared mutable state, panic containment, cooperative timeouts, fuel budgets, and automatic retries.
+Any gated side effect (`net`, `files.read`, `files.write`, `env`) must be declared explicitly in code (`needs` / `allow [...]`) and permitted by `vard.toml`. If `vard.toml` is missing, malformed, or omits `[capabilities]`, Vard **fails closed** (deny-by-default across the CLI and LSP) unless the user explicitly passes `--allow-all` for standalone scripts. Risky work and untrusted plugins run inside lightweight **Cells** with zero shared mutable state, panic containment, cooperative timeouts, fuel budgets, and automatic retries.
 
 ## Why Vard?
 
 Modern ecosystems suffer from two systemic problems:
 
-1. **Ambient Authority & Supply-Chain Attacks** — In most languages, every imported package silently inherits full access to environment variables, the filesystem, and outbound sockets. In Vard, no function can touch a capability unless it is explicitly declared with `needs` / `allow [...]` — and when a valid `vard.toml` defines `[capabilities]`, approved by the manifest policy as well. The `module_loader` library implements dependency graph loading and strict capability **attenuation** *(library API — not yet wired into `vard check` / `vard run`)*.
+1. **Ambient Authority & Supply-Chain Attacks** — In most languages, every imported package silently inherits full access to environment variables, the filesystem, and outbound sockets. In Vard, no function can touch a capability unless it is explicitly declared with `needs` / `allow [...]` and approved by the manifest policy (or explicitly opted in with `--allow-all` for standalone `.vd` files). The `module_loader` library implements dependency graph loading and strict capability **attenuation** *(library API — not yet wired into `vard check` / `vard run`)*.
 2. **Cascading Crashes** — An uncaught panic in a plugin, parser, or worker can bring down an entire process. Vard isolates risky execution inside **Cells** that contain panics, enforce timeouts and fuel budgets, retry on failure (re-running the block **without** rolling back completed side effects, and a timed-out attempt does not wait for an in-flight host call to stop before returning `Broken` or starting a retry — do not treat a timeout as proof that effects have stopped, and use idempotent operations or idempotency keys for effectful calls), and return a typed `Result[T, CellError]` (`Ok` or `Broken`).
 
 | Capability / Property | Typical Scripting Languages | Vard (`.vd`) |
 | :--- | :--- | :--- |
-| Ambient authority | Full process access by default | Explicit `needs`; deny-by-default with `[capabilities]` in `vard.toml` |
+| Ambient authority | Full process access by default | Explicit `needs`; fail-closed deny-by-default (`--allow-all` opt-in for standalone files) |
 | Dependency scoping | All-or-nothing trust | Manifest `allow = [...]` declarations; `module_loader` attenuation library *(CLI integration pending)* |
 | Host / path scoping | Runtime library boilerplate | Declarative `net:api.stripe.com`, `files.read:./data` *(relative file scopes resolve against the process working directory; use absolute paths for cwd-independent rules and OS-level confinement when untrusted actors can modify scoped paths, as path validation and open are not atomic)* |
 | Null safety | `null` / `None` runtime errors | No `null`; `T?` optionals + `or` fallback + exhaustive `when` |
@@ -88,24 +88,27 @@ flowchart TD
 cargo install --git https://github.com/Sarthak702-droid/Vard.git --locked
 ```
 
-**Prebuilt Binary Installers (SHA-256 verified)** — published automatically by `.github/workflows/release.yml` on `v*` tags:
+**Prebuilt Binary Installers (SHA-256 verified)** — published automatically by `.github/workflows/release.yml` on `v*` tags. Prefer **tag-pinned** installer URLs and verify release provenance with GitHub CLI attestations:
 
 ```bash
 # macOS & Linux (static musl on Linux x86_64/arm64; native Apple Silicon & Intel on macOS)
-curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/v0.1.0/install.sh | sh
 
 # Pin version / skip PATH edits / uninstall
-curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.sh | sh -s -- --version v0.1.0
-curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.sh | sh -s -- --no-modify-path
-curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.sh | sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/v0.1.0/install.sh | sh -s -- --version v0.1.0
+curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/v0.1.0/install.sh | sh -s -- --no-modify-path
+curl -fsSL https://raw.githubusercontent.com/Sarthak702-droid/Vard/v0.1.0/install.sh | sh -s -- --uninstall
+
+# Verify SLSA / Sigstore build provenance of downloaded release assets
+gh attestation verify vard-*.tar.gz --owner Sarthak702-droid
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Sarthak702-droid/Vard/v0.1.0/install.ps1 | iex
 
 # Uninstall on Windows
-$env:VARD_UNINSTALL = "1"; irm https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.ps1 | iex
+$env:VARD_UNINSTALL = "1"; irm https://raw.githubusercontent.com/Sarthak702-droid/Vard/v0.1.0/install.ps1 | iex
 ```
 
 **Build from Local Clone** (requires Rust stable toolchain):
@@ -121,7 +124,7 @@ vard --version
 
 - **Homebrew / Winget / Scoop:** templates under [`packaging/`](packaging/) (`vard.rb`, `VardLang.Vard.yaml`, and `vard.json` are rendered with real SHA-256 checksums on every tagged release; see [`packaging/README.md`](packaging/README.md)).
 - **cargo-binstall:** configured via `[package.metadata.binstall]` in `Cargo.toml`.
-- **VS Code extension:** [`editor/vscode/`](editor/vscode/) (syntax highlighting, LSP diagnostics/hover/completions/quick fixes, formatting, snippets, and security audit commands; `.vsix` attached to each release).
+- **VS Code extension:** [`editor/vscode/`](editor/vscode/) (syntax highlighting, Workspace Trust gating, LSP diagnostics/hover/completions/quick fixes, formatting, snippets, and security checks; `.vsix` attached to each release).
 
 ### Your First Vard Project
 
@@ -130,7 +133,7 @@ vard --version
 vard new my_gateway
 cd my_gateway
 
-# Statically check types, capabilities, and (when valid) manifest rules
+# Statically check types, capabilities, and manifest rules
 vard check main.vd
 
 # Run the program
@@ -215,7 +218,7 @@ fn run_untrusted_agent_tool(payload: Text) -> Text:
 
 ## Security Manifest
 
-Every Vard project declares its security posture in `vard.toml` — a readable **Security Nutrition Label** enforced statically and at runtime, paired with `vard.lock` (`src/lockfile.rs`) for dependency metadata and capability drift detection. The lockfile digest hashes each dependency's `name@version|allow=...` (not dependency source contents or the project's root `[capabilities].allow`, which requires separate review), and `vard check` compares the stored `sha256` to the manifest-derived digest rather than validating other displayed `vard.lock` fields. Drift is checked by `vard check` (not `vard run`), is skipped when `vard.lock` is absent, and for directory checks only inspects the lockfile resolved from the requested path — so ensure `vard.lock` is present and run `vard check .` inside each project directory before execution:
+Every Vard project declares its security posture in `vard.toml` — a readable **Security Nutrition Label** enforced statically and at runtime, paired with `vard.lock` (`src/lockfile.rs`) for dependency metadata and capability drift detection. The lockfile digest hashes each dependency's `name@version|source=<src>|allow=<caps>` (`source=` is included in the canonical digest). When `vard.lock` is present, capability drift is checked (`E0501`) by `vard check`, `vard run`, `vard fix`, `vard test`, and `vard build`.
 
 ```toml
 [package]
@@ -242,13 +245,13 @@ vard add stripe_sdk --version 3.4.1 --allow net:api.stripe.com
 | Command | Description |
 | :--- | :--- |
 | `vard new <name>` | Scaffold a new project with `vard.toml` and `main.vd` |
-| `vard run <file>` | Parse, verify types & capabilities, lower to VIR, and execute |
-| `vard check <path>` | Static verification of types, capabilities, and valid manifests (`--json`, `--emit-tokens`, `--emit-ast`, `--emit-vir`; note: discovery stops at the nearest `vard.toml` and discards a malformed manifest rather than falling back to a parent manifest, leaving policy unrestricted — so validate both TOML syntax and required manifest schema fields such as `[package]` and `[capabilities]` independently before relying on it) |
-| `vard fix <file>` | Apply machine-applicable remediation fixes such as missing `needs` clauses (`--dry-run`) |
+| `vard run <file>` | Parse, verify types, capabilities, & `vard.lock`, lower to VIR, and execute (`--allow-all` opts into unrestricted standalone execution) |
+| `vard check <path>` | Static verification of types, capabilities, manifests, and `vard.lock` (`--json`, `--emit-tokens`, `--emit-ast`, `--emit-vir`, `--allow-all`) |
+| `vard fix <file>` | Apply machine-applicable remediation fixes such as missing `needs` clauses (`--dry-run`, `--allow-all`) |
 | `vard fmt <path>` | Format `.vd` source files to canonical 4-space style (`--check` exits non-zero if unformatted) |
-| `vard test [path]` | Execute `.vd` test files via `run_captured` (defaults to `./tests`; note that a `cell` returning `Broken` counts as passed unless the file produces a runtime error, and an uncaught `sys.panic` outside a `cell` aborts the remaining test run rather than failing just one file) |
+| `vard test [path]` | Execute `.vd` test files via `run_captured_isolated` (defaults to `./tests`; fails a test file if an unhandled `cell` returns `Broken` or produces a runtime error; accepts `--allow-all`) |
 | `vard add <pkg>` | Display the proposed `--allow` grant as a nutrition label and add a bounded dependency to `vard.toml` (`--version`, `--allow`, `--path`, `--yes`) |
-| `vard build <file>` | Emit a verified VIR JSON bundle (`--target vir`, default) or Rust preview transpilation (`--target rust`) |
+| `vard build <file>` | Emit a verified VIR JSON bundle (`--target vir`, default) or Rust preview transpilation (`--target rust`; checks `vard.lock`, accepts `--allow-all`) |
 | `vard lsp` | Start the Vard Language Server Protocol endpoint |
 | `vard upgrade` | Check for Vard toolchain updates |
 
@@ -256,7 +259,7 @@ vard add stripe_sdk --version 3.4.1 --allow net:api.stripe.com
 
 ## Diagnostics & AI-Native Ergonomics
 
-With `vard check --json <path>`, Vard emits deterministic JSON-lines diagnostics for compile, type, and capability checks (note: capability drift emits an `E0501` JSON line on stdout, while load/policy errors — such as an invalid `vard.lock` or unknown capability rule — are written to stderr as plain text):
+With `vard check --json <path>`, Vard emits deterministic JSON-lines diagnostics for compile, type, capability, and `vard.lock` drift checks:
 
 ```json
 {"status":"error","code":"E0401","message":"...","location":{"file":"main.vd","line":14,"col":12},"context":"...","remediation":"..."}
@@ -271,7 +274,7 @@ With `vard check --json <path>`, Vard emits deterministic JSON-lines diagnostics
 | `E0402` | Capability denied by `vard.toml` |
 | `E0403` | Network host denied by `net:<host>`, denied scoped file path, or suspicious import path |
 | `E0405` | Capability not granted to enclosing `cell allow [...]` |
-| `E0501` | Lockfile (`vard.lock`) capability drift detected by `vard check` |
+| `E0501` | Lockfile (`vard.lock`) capability drift detected by `vard check`, `run`, `fix`, `test`, or `build` |
 
 - **Single-file AI reference:** Feed [`llms.txt`](llms.txt) directly into an LLM context window for accurate Vard v0.1 code generation.
 - **Formal grammar:** [`grammar.ebnf`](grammar.ebnf) documents the complete syntax specification.
@@ -297,15 +300,15 @@ From the repository root, run any example with `vard run examples/<file>.vd` (or
 ## Tooling & Ecosystem
 
 - **VS Code Extension & LSP ([`editor/vscode/`](editor/vscode/), [`src/lsp.rs`](src/lsp.rs)):**
-  Provides TextMate syntax highlighting ([`editor/vard.tmLanguage.json`](editor/vard.tmLanguage.json)), language configuration, workspace-trust gating on `vard.serverPath`, and LSP support for `didOpen`, `didChange`, `didSave`, `didClose`, `hover`, `codeAction`, `completion`, and `publishDiagnostics`.
+  Provides TextMate syntax highlighting ([`editor/vard.tmLanguage.json`](editor/vard.tmLanguage.json)), language configuration, Workspace Trust gating on `vard.serverPath`, `vard.allowAll`, and `vard.auditLogPath`, and LSP support for `didOpen`, `didChange`, `didSave`, `didClose`, `hover`, `codeAction`, `completion`, and `publishDiagnostics`.
 - **Browser Playground ([`playground/`](playground/)):**
-  Runs checks inside a dedicated **Web Worker** (`playground/worker.js`) with a strict Content Security Policy, timeout & stop button, and comment/string-safe capability pills. The `./playground/build_wasm.sh` script compiles the `wasm32-unknown-unknown` library target (it does not currently produce `playground/vard.wasm` with the exports expected by the worker, so the playground uses its built-in static analyzer fallback).
+  Runs checks and pure Vard programs inside a dedicated **Web Worker** (`playground/worker.js`) with a strict Content Security Policy (no `'unsafe-inline'` scripts), external `app.js`, inline SVG branding, fetch/execution timeouts, and comment/string-safe capability pills. `src/wasm.rs` exports the pure-Rust ABI (`vard_alloc`, `vard_dealloc`, `vard_free_result`, `vard_check_json`, `vard_run_json`) compiled via `./playground/build_wasm.sh` into `playground/vard.wasm`.
 - **WASI 0.2/0.3 Component Contract ([`wit/vard.wit`](wit/vard.wit), [`src/wasi_bridge.rs`](src/wasi_bridge.rs)):**
   Defines `pure-plugin` and `vard-app` WIT worlds plus the `arbitrate_wit_import` library function for deny-by-default evaluation of `net`, `files-read`, `files-write`, and `env` imports *(not called automatically by the tree-walk runtime; host embedders must invoke it and enforce its decision)*.
 
 ## Testing & Verification
 
-Vard ships a multi-layer verification suite. GitHub Actions runs **Layers 1–4** and `vard check examples/` across **Ubuntu, macOS, and Windows** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)); Layer 5 is run locally:
+Vard ships a multi-layer verification suite. GitHub Actions runs **Layers 1–4**, `vard check examples/`, a `packaging/render_manifests.py` smoke test, WASM export verification, and `cargo clippy` across CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)); Layer 5 is run locally:
 
 ```bash
 # Run Layers 1–4 (snapshots, negative security, cell isolation, golden fixtures, CLI, regressions)
@@ -333,14 +336,14 @@ python3 benchmarks/ai_tasks/run_benchmark.py
 
 | Path | Description |
 | :--- | :--- |
-| `src/` | Rust compiler pipeline (lexer, parser, checker, VIR, runtime), module loader, manifest & lockfile, formatter, LSP, CLI, WASI bridge |
+| `src/` | Rust compiler pipeline (lexer, parser, checker, VIR, runtime), module loader, manifest & lockfile, formatter, LSP, WASM ABI, CLI, WASI bridge |
 | `examples/` | 10 runnable `.vd` programs demonstrating core language and sandboxing patterns |
 | `tests/` | Layers 1–4 test suites, snapshots, and golden fixtures |
 | `benchmarks/ai_tasks/` | Layer 5 AI ergonomics benchmark tasks, solutions, runner, and results |
 | `wit/` | WASI 0.2/0.3 Component Model WIT interface contract (`vard.wit`) |
-| `playground/` | CSP-hardened browser playground with Web Worker isolation and WASM build script |
+| `playground/` | CSP-hardened browser playground with Web Worker isolation, `app.js`, `vard.wasm`, and WASM build script |
 | `editor/` | TextMate grammar and VS Code extension integrating `vard lsp` |
-| `packaging/` | Homebrew formula and Winget manifest templates |
+| `packaging/` | Homebrew formula, Winget manifest, and Scoop manifest templates + renderer |
 | `assets/` & `docs/` | Logo assets (`vard-logo.png`, `vard-logo.svg`), [`docs/brand.md`](docs/brand.md), and [`docs/AUDIT_AND_ISSUES.md`](docs/AUDIT_AND_ISSUES.md) |
 | `llms.txt` & `grammar.ebnf` | Prompt-optimized v0.1 language reference and formal EBNF grammar |
 
@@ -362,7 +365,7 @@ See [`docs/brand.md`](docs/brand.md) for logo usage and typography guidelines.
 
 1. Fork the repository and create a feature branch from `main`.
 2. Make your changes and run `cargo test --workspace --locked` and `cargo run -- check examples/`.
-3. Check formatting on code you touch with `cargo fmt --all -- --check` and `cargo run -- fmt --check examples/` *(both are currently advisory `continue-on-error: true` checks in CI — avoid reformatting unrelated files)*.
+3. Check formatting on code you touch with `cargo fmt --all -- --check` and `cargo run -- fmt --check examples/`.
 4. Open a pull request describing the change and any security or capability implications.
 
 See [`docs/AUDIT_AND_ISSUES.md`](docs/AUDIT_AND_ISSUES.md) for tracked architecture and hardening items.

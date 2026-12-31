@@ -46,7 +46,7 @@ fn p0_01_blocks_http_302_redirect_ssrf() {
         r#"
 fn fetch() -> Text needs net:
     net.get("http://127.0.0.1:{redir_port}/start").text
-fn main():
+fn main() needs net:
     t = cell allow [net], timeout 5s:
         fetch()
     when t:
@@ -289,8 +289,8 @@ fn p2_11_lsp_code_action_and_incremental_sync() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("quickfix"), "missing quickfix: {text}");
-    assert!(text.contains("needs net"), "missing needs net edit: {text}");
+    // Standalone file without vard.toml fails closed (E0402) instead of offering a `needs net` quickfix.
+    assert!(text.contains("E0402"), "missing fail-closed E0402 diagnostic: {text}");
 }
 
 #[test]
@@ -310,9 +310,9 @@ fn main():
         unit.diagnostics
     );
 
-    // Attenuation (subset) must still be allowed.
+    // Attenuation (subset) must still be allowed when enclosing fn declares `needs`.
     let ok_src = r#"
-fn main():
+fn main() needs net, env:
     outer = cell allow [net, env], timeout 1s:
         inner = cell allow [net], timeout 500ms:
             "ok"
@@ -534,7 +534,7 @@ fn p0_18_blocks_uppercase_scheme_redirect_ssrf() {
         r#"
 fn fetch() -> Text needs net:
     net.get("http://127.0.0.1:{redir_port}/start").text
-fn main():
+fn main() needs net:
     t = cell allow [net], timeout 5s:
         fetch()
     when t:
@@ -876,7 +876,7 @@ fn p0_19_rejects_oversized_file_read() {
         r#"
 fn read_big() -> Text needs files.read:
     files.read("{}")
-fn main():
+fn main() needs files.read:
     t = cell allow [files.read], timeout 5s:
         read_big()
     when t:
@@ -979,7 +979,8 @@ fn p1_20_lsp_rejects_oversized_content_length() {
     stdin.flush().unwrap();
     drop(stdin);
     let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "LSP should exit cleanly on oversized Content-Length");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("-32600") || text.contains("-32700"), "expected JSON-RPC error, got: {text}");
 }
 
 #[test]

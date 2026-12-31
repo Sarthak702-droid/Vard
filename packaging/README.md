@@ -1,6 +1,6 @@
 # Packaging & Releases
 
-Vard ships prebuilt binaries and package manager manifests automatically via [`.github/workflows/release.yml`](../.github/workflows/release.yml).
+Vard ships prebuilt binaries, editor packages, and package manager manifests automatically via [`.github/workflows/release.yml`](../.github/workflows/release.yml).
 
 ## Release Artifacts
 
@@ -12,6 +12,7 @@ Pushing a tag matching `v*` (for example `v0.1.0`, matching `version` in `Cargo.
 - `vard-aarch64-apple-darwin.tar.gz`
 - `vard-x86_64-apple-darwin.tar.gz`
 - `vard-x86_64-pc-windows-msvc.zip`
+- `vard-lang-<version>.vsix` (VS Code extension package)
 - `SHA256SUMS` (verified by both `install.sh` and `install.ps1`)
 - `vard.rb` (Homebrew formula with prebuilt binary URLs + SHA-256)
 - `VardLang.Vard.yaml` (Winget 1.6.0 singleton manifest with SHA-256)

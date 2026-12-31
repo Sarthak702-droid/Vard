@@ -89,20 +89,26 @@ jobs:
 
       - name: Build release binary (Linux gnu / macOS / Windows)
         if: "!matrix.musl"
-        run: cargo build --release --locked --bin vard --target ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --bin vard --target "$TARGET"
 
       - name: Build release binary (Linux static musl)
         if: matrix.musl
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          CC_VAR="CC_$(echo '${{ matrix.target }}' | tr '-' '_')"
-          env "${CC_VAR}=musl-gcc" cargo build --release --locked --bin vard --target ${{ matrix.target }}
+          CC_VAR="CC_$(printf '%s' "$TARGET" | tr '-' '_')"
+          env "${CC_VAR}=musl-gcc" cargo build --release --locked --bin vard --target "$TARGET"
 
       - name: Smoke-test native binary (Unix)
         if: matrix.smoke && runner.os != 'Windows'
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          BIN="target/${{ matrix.target }}/release/vard"
+          BIN="target/$TARGET/release/vard"
           "$BIN" --version
           TMP_DIR="$(mktemp -d)"
           TMP_VD="$TMP_DIR/hello.vd"
@@ -114,8 +120,10 @@ jobs:
       - name: Smoke-test native binary (Windows)
         if: matrix.smoke && runner.os == 'Windows'
         shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          $Bin = "target\${{ matrix.target }}\release\vard.exe"
+          $Bin = "target\$env:TARGET\release\vard.exe"
           & $Bin --version
           $TmpVd = Join-Path $env:RUNNER_TEMP "hello.vd"
           Set-Content -Path $TmpVd -Value "fn main():`n    terminal.print(`"hello vard`")"
@@ -126,16 +134,20 @@ jobs:
       - name: Package archive (tar.gz)
         if: matrix.archive == 'tar.gz'
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           mkdir -p dist
-          tar -czf "dist/vard-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" vard
+          tar -czf "dist/vard-$TARGET.tar.gz" -C "target/$TARGET/release" vard
 
       - name: Package archive (zip)
         if: matrix.archive == 'zip'
         shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path "target\${{ matrix.target }}\release\vard.exe" -DestinationPath "dist\vard-${{ matrix.target }}.zip" -Force
+          Compress-Archive -Path "target\$env:TARGET\release\vard.exe" -DestinationPath "dist\vard-$env:TARGET.zip" -Force
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -160,10 +172,12 @@ jobs:
       - name: Package .vsix
         shell: bash
         working-directory: editor/vscode
+        env:
+          npm_config_ignore_scripts: "true"
         run: |
           mkdir -p ../../dist
           VERSION="$(node -p "require('./package.json').version")"
-          npx --yes @vscode/vsce package --no-dependencies --out "../../dist/vard-lang-${VERSION}.vsix"
+          npx --yes @vscode/vsce@3.2.2 package --no-dependencies --out "../../dist/vard-lang-${VERSION}.vsix"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist-vscode
@@ -184,16 +198,23 @@ jobs:
       - name: Resolve and validate version
         id: version
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            TAG="${GITHUB_REF_NAME}"
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$GITHUB_REF_NAME"
           else
-            TAG="${{ github.event.inputs.version }}"
+            TAG="$INPUT_VERSION"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "error: Invalid release tag '$TAG' (expected ^v[0-9]+.[0-9]+.[0-9]+(-[0-9A-Za-z.-]+)?$)" >&2
+            exit 1
           fi
           VERSION="${TAG#v}"
           CARGO_VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
           echo "Resolved tag=$TAG version=$VERSION cargo_version=$CARGO_VERSION"
-          if [ "${{ github.event_name }}" = "push" ] && [ "$VERSION" != "$CARGO_VERSION" ]; then
+          if [ "$EVENT_NAME" = "push" ] && [ "$VERSION" != "$CARGO_VERSION" ]; then
             echo "error: Tag $TAG does not match Cargo.toml version $CARGO_VERSION" >&2
             exit 1
           fi
@@ -216,10 +237,13 @@ jobs:
 
       - name: Render Homebrew, Winget, and Scoop manifests
         shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          REPO: ${{ github.repository }}
         run: |
           python3 packaging/render_manifests.py \
-            --version "${{ steps.version.outputs.version }}" \
-            --repo "${{ github.repository }}" \
+            --version "$VERSION" \
+            --repo "$REPO" \
             --checksums release-assets/SHA256SUMS \
             --out-dir release-assets
 

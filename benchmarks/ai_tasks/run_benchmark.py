@@ -25,7 +25,7 @@ from pathlib import Path
 def load_task_specs(tasks_path: Path) -> dict[str, dict]:
     if not tasks_path.is_file():
         return {}
-    data = json.loads(tasks_path.read_text())
+    data = json.loads(tasks_path.read_text(encoding="utf-8"))
     return {t["id"]: t for t in data.get("tasks", [])}
 
 
@@ -125,33 +125,43 @@ def run_vd_task(path: Path, bin_path: str, spec: dict) -> dict:
                     )
                     staged_run = tmp_dir / f"run_{path.name}"
                     staged_run.write_text(src, encoding="utf-8")
-                    run = subprocess.run(
-                        [resolved_bin, "run", str(staged_run)],
-                        capture_output=True,
-                        text=True,
-                        timeout=5,
-                        cwd=tmp_dir,
-                    )
-                    run_ok = run.returncode == 0
-                    out = run.stdout.strip()
-                    err = run.stderr.strip()
+                    try:
+                        run = subprocess.run(
+                            [resolved_bin, "run", str(staged_run)],
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                            cwd=tmp_dir,
+                        )
+                        run_ok = run.returncode == 0
+                        out = run.stdout.strip()
+                        err = run.stderr.strip()
+                    except subprocess.TimeoutExpired:
+                        run_ok = False
+                        out = ""
+                        err = "timed out after 5s"
                 finally:
                     server.shutdown()
                     server.server_close()
             else:
                 env = os.environ.copy()
                 env.pop("API_URL", None)
-                run = subprocess.run(
-                    [resolved_bin, "run", str(staged)],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                    env=env,
-                    cwd=tmp_dir,
-                )
-                run_ok = run.returncode == 0
-                out = run.stdout.strip()
-                err = run.stderr.strip()
+                try:
+                    run = subprocess.run(
+                        [resolved_bin, "run", str(staged)],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        env=env,
+                        cwd=tmp_dir,
+                    )
+                    run_ok = run.returncode == 0
+                    out = run.stdout.strip()
+                    err = run.stderr.strip()
+                except subprocess.TimeoutExpired:
+                    run_ok = False
+                    out = ""
+                    err = "timed out after 5s"
 
             if run_ok:
                 output_ok, mismatch = verify_output(out, spec)
@@ -175,7 +185,7 @@ def run_vd_task(path: Path, bin_path: str, spec: dict) -> dict:
 
 def run_toml_task(path: Path, spec: dict) -> dict:
     try:
-        data = tomllib.loads(path.read_text())
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
         ok = "package" in data and "dependencies" in data
         err = ""
         if ok and "expected_dependencies" in spec:
@@ -225,11 +235,17 @@ def main() -> int:
         elif path.suffix == ".toml":
             results.append(run_toml_task(path, spec))
 
+    if not results:
+        print(f"No .vd or .toml solution files found in: {sol_dir}", file=sys.stderr)
+        return 1
+
     passed = sum(
         1 for r in results if r["check_pass"] and r["run_pass"] and r["output_pass"]
     )
     report = {"passed": passed, "total": len(results), "results": results}
-    Path(args.out).write_text(json.dumps(report, indent=2) + "\n")
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Layer 5 AI Benchmark: {passed}/{len(results)} passed -> {args.out}")
     return 0 if passed == len(results) else 1
 

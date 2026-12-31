@@ -49,7 +49,7 @@
       "check_pass": true,
       "run_pass": true,
       "output_pass": true,
-      "stdout": "len=5438"
+      "stdout": "len=6533"
     },
     {
       "task": "08_panic_recovery_cell.vd",

@@ -1,6 +1,8 @@
 /* Vard Playground Web Worker — isolates static/WASM execution off the UI thread. */
 "use strict";
 
+const WASM_FETCH_TIMEOUT_MS = 8000;
+
 function stripCommentsAndStrings(src) {
   let out = "";
   let inStr = false;
@@ -41,6 +43,12 @@ function stripCommentsAndStrings(src) {
   return out;
 }
 
+function lineIndent(line) {
+  const m = line.match(/^[ \t]*/);
+  if (!m) return 0;
+  return m[0].replace(/\t/g, "    ").length;
+}
+
 function analyzeStatic(src) {
   const cleaned = stripCommentsAndStrings(src);
   const lines = cleaned.split("\n");
@@ -54,16 +62,20 @@ function analyzeStatic(src) {
   const diags = [];
   let activeFn = null;
   let fnNeeds = new Set();
-  let cellAllows = new Set();
-  let inCell = false;
+  let cellStack = [];
 
   lines.forEach((line, idx) => {
     if (!line.trim()) return;
+    const indent = lineIndent(line);
+    while (cellStack.length > 0 && indent <= cellStack[cellStack.length - 1].indent) {
+      cellStack.pop();
+    }
+
     const fnMatch = line.match(/^fn\s+([a-zA-Z_]\w*)\b([^:]*):/);
     if (fnMatch) {
       activeFn = fnMatch[1];
       fnNeeds = new Set();
-      inCell = false;
+      cellStack = [];
       const nm = fnMatch[2].match(/\bneeds\s+(.+)$/);
       if (nm) {
         nm[1]
@@ -75,15 +87,20 @@ function analyzeStatic(src) {
     }
     const cellMatch = line.match(/\bcell\s+allow\s*\[([^\]]*)\]/);
     if (cellMatch) {
-      inCell = true;
-      cellAllows = new Set(
+      const rawAllows = new Set(
         cellMatch[1]
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean)
       );
+      const effectiveAllows = cellStack.length > 0
+        ? new Set([...rawAllows].filter((c) => cellStack[cellStack.length - 1].allows.has(c)))
+        : rawAllows;
+      cellStack.push({ indent, allows: effectiveAllows });
       return;
     }
+    const inCell = cellStack.length > 0;
+    const cellAllows = inCell ? cellStack[cellStack.length - 1].allows : null;
     for (const ef of effects) {
       const m = line.match(ef.re);
       if (!m) continue;
@@ -119,8 +136,12 @@ let wasmReady = false;
 let wasmCanRun = false;
 
 async function initWasm() {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => controller.abort(), WASM_FETCH_TIMEOUT_MS)
+    : null;
   try {
-    const resp = await fetch("./vard.wasm");
+    const resp = await fetch("./vard.wasm", controller ? { signal: controller.signal } : undefined);
     if (!resp.ok) {
       return false;
     }
@@ -136,7 +157,11 @@ async function initWasm() {
       return true;
     }
   } catch (_) {
-    // Graceful fallback to static analyzer when vard.wasm is not available.
+    // Graceful fallback to static analyzer when vard.wasm is not available or times out.
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
   }
   return false;
 }

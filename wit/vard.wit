@@ -12,11 +12,12 @@ interface net {
     }
     get: func(url: string) -> result<response, string>;
     post: func(url: string, body: string) -> result<response, string>;
+    request: func(method: string, url: string, body: string) -> result<response, string>;
 }
 
 interface files-read {
     read: func(path: string) -> result<string, string>;
-    exists: func(path: string) -> bool;
+    exists: func(path: string) -> result<bool, string>;
     list: func(path: string) -> result<list<string>, string>;
 }
 

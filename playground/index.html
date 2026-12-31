@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta
     http-equiv="Content-Security-Policy"
-    content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self';"
+    content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self';"
   />
   <title>Vard Playground — Zero-Trust Capability Language</title>
   <style>
@@ -40,7 +40,7 @@
       flex-wrap: wrap;
     }
     .brand { display: flex; align-items: center; gap: 12px; }
-    .brand img { width: 34px; height: 34px; border-radius: 6px; }
+    .brand svg { width: 34px; height: 34px; border-radius: 6px; flex-shrink: 0; }
     .brand h1 { font-size: 18px; letter-spacing: 0.14em; font-weight: 700; }
     .brand span { color: var(--muted); font-size: 12px; letter-spacing: 0; }
     .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
@@ -122,7 +122,20 @@
 <body>
   <header>
     <div class="brand">
-      <img src="../assets/vard-logo.svg" alt="Vard" />
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="34" height="34" role="img" aria-label="Vard">
+        <rect width="512" height="512" rx="32" fill="#0E1014"/>
+        <g transform="translate(256, 256)">
+          <polygon points="-138,-108 -18,-108 -42,-70 -96,-70 -16,74 0,104 -18,134" fill="#F4F5F7"/>
+          <polygon points="-96,-70 -42,-70 -20,-34 -50,-16" fill="#9AA3B0"/>
+          <polygon points="-50,-16 -20,-34 -8,6 -38,24" fill="#9AA3B0"/>
+          <polygon points="138,-108 18,-108 42,-70 96,-70 16,74 0,104 18,134" fill="#F4F5F7"/>
+          <polygon points="96,-70 42,-70 20,-34 50,-16" fill="#9AA3B0"/>
+          <polygon points="-18,134 0,104 18,134 0,160" fill="#9AA3B0"/>
+          <polygon points="-48,-46 -6,-70 -6,-44 -28,-31 -28,12 -6,25 -6,50 -48,26" fill="#9AA3B0"/>
+          <polygon points="6,-70 48,-46 48,26 6,50 6,25 28,12 28,-31 6,-44" fill="#FF5A1F"/>
+          <polygon points="0,-40 24,-26 24,8 0,22 -24,8 -24,-26" fill="#0E1014"/>
+        </g>
+      </svg>
       <div>
         <h1>VARD <span>v0.1 Interactive WASM Playground</span></h1>
       </div>
@@ -130,7 +143,7 @@
     <div class="controls">
       <select id="preset">
         <option value="recovery">Cell Panic Recovery (Runnable)</option>
-        <option value="domain">Records & Exhaustive When (Runnable)</option>
+        <option value="domain">Records &amp; Exhaustive When (Runnable)</option>
         <option value="cell">Network Capability Cell</option>
         <option value="violation">Capability Violation (E0401)</option>
       </select>
@@ -146,180 +159,10 @@
       <div class="cap-bar" id="caps"></div>
     </section>
     <section class="pane">
-      <div class="pane-head"><span>Diagnostics & Runtime Output</span><span id="status" class="badge-warn">INITIALIZING</span></div>
+      <div class="pane-head"><span>Diagnostics &amp; Runtime Output</span><span id="status" class="badge-warn">INITIALIZING</span></div>
       <pre id="output"></pre>
     </section>
   </main>
-  <script>
-    const PRESETS = {
-      recovery: `fn main():\n    task = cell allow [], timeout 1s, retry 1:\n        sys.panic("transient fault")\n    when task:\n        Ok(_):\n            terminal.print("unexpected success")\n        Broken(err):\n            terminal.print("Recovered safely: kind={err.kind} attempts={err.attempts}")`,
-      domain: `choice PaymentStatus:\n    Pending\n    Paid(receipt_id: Text)\n    Failed(reason: Text)\n\nfn process(status: PaymentStatus) -> Text:\n    when status:\n        Pending: "Awaiting authorization"\n        Paid(id): "Receipt #{id}"\n        Failed(reason): "Rejected: {reason}"\n\nfn main():\n    terminal.print(process(Pending))\n    terminal.print(process(Paid(receipt_id: "100")))\n    terminal.print(process(Failed(reason: "declined")))`,
-      cell: `fn fetch_rate(currency: Text) -> Float needs net:\n    res = net.get("https://api.exchange.internal/v1/{currency}")\n    res.json.get_float("rate")\n\nfn main():\n    task = cell allow [net], timeout 2s, retry 2:\n        fetch_rate("EUR")\n    when task:\n        Ok(rate):\n            terminal.print("Current rate: {rate}")\n        Broken(err):\n            terminal.print("Recovered safely: {err.message}")`,
-      violation: `fn fetch_rate(currency: Text) -> Float:\n    # Missing 'needs net' triggers E0401!\n    res = net.get("https://api.exchange.internal/v1/{currency}")\n    res.json.get_float("rate")`
-    };
-    const EXEC_TIMEOUT_MS = 5000;
-    const codeEl = document.getElementById("code");
-    const outEl = document.getElementById("output");
-    const capsEl = document.getElementById("caps");
-    const statusEl = document.getElementById("status");
-    const presetEl = document.getElementById("preset");
-    const checkBtn = document.getElementById("checkBtn");
-    const runBtn = document.getElementById("runBtn");
-    const stopBtn = document.getElementById("stopBtn");
-
-    let worker = null;
-    let workerReady = false;
-    let wasmCanRun = false;
-    let pendingAction = null;
-    let reqSeq = 1;
-    let activeReqId = null;
-    let execTimer = null;
-
-    function renderCapPills(capabilities) {
-      const detected = new Set(capabilities || []);
-      capsEl.innerHTML = ["net", "files.read", "files.write", "env"]
-        .map(c => `<span class="pill ${detected.has(c) ? "active" : ""}">${detected.has(c) ? "GATE: " : ""}${c}</span>`)
-        .join("");
-    }
-
-    function clearExecTimer() {
-      if (execTimer !== null) {
-        clearTimeout(execTimer);
-        execTimer = null;
-      }
-      stopBtn.disabled = true;
-    }
-
-    function spawnWorker() {
-      if (worker) {
-        worker.terminate();
-      }
-      workerReady = false;
-      wasmCanRun = false;
-      runBtn.disabled = true;
-      activeReqId = null;
-      clearExecTimer();
-      worker = new Worker("./worker.js");
-      worker.addEventListener("message", (ev) => {
-        const msg = ev.data || {};
-        if (msg.type === "ready") {
-          workerReady = true;
-          wasmCanRun = Boolean(msg.wasm && msg.canRun);
-          runBtn.disabled = !wasmCanRun;
-          statusEl.textContent = msg.wasm ? "WASM READY" : "STATIC READY";
-          statusEl.className = "badge-ok";
-          if (pendingAction) {
-            const action = pendingAction;
-            pendingAction = null;
-            dispatch(action, codeEl.value);
-          }
-          return;
-        }
-        if (msg.id !== activeReqId) return;
-        activeReqId = null;
-        clearExecTimer();
-        if (msg.type === "error") {
-          statusEl.textContent = "RUNTIME ERROR";
-          statusEl.className = "badge-err";
-          outEl.textContent = `Worker error: ${msg.message}`;
-          return;
-        }
-        if (msg.type === "result") {
-          renderCapPills(msg.capabilities);
-          const diags = msg.diagnostics || [];
-          const errors = diags.filter(d => d.status === "error");
-          if (errors.length === 0) {
-            statusEl.textContent = msg.mode === "wasm" ? "VERIFIED (WASM)" : "VERIFIED";
-            statusEl.className = "badge-ok";
-            const capText = (msg.capabilities && msg.capabilities.length)
-              ? msg.capabilities.join(", ")
-              : "none (pure)";
-            const warnBlock = diags.length
-              ? `\n\nWarnings:\n${diags.map(d => JSON.stringify(d, null, 2)).join("\n\n")}`
-              : "";
-            outEl.textContent = `✓ main.vd — types & capabilities verified (${msg.mode})\n\nDetected capabilities: ${capText}${warnBlock}`;
-          } else {
-            statusEl.textContent = `${errors.length} ERROR(S)`;
-            statusEl.className = "badge-err";
-            outEl.textContent = diags.map(d => JSON.stringify(d, null, 2)).join("\n\n");
-          }
-          return;
-        }
-        if (msg.type === "run_result") {
-          renderCapPills(msg.capabilities);
-          const diags = msg.diagnostics || [];
-          if (!msg.ok) {
-            statusEl.textContent = "FAILED (WASM)";
-            statusEl.className = "badge-err";
-            const parts = [];
-            if (msg.stdout) parts.push(`stdout:\n${msg.stdout}`);
-            if (msg.stderr) parts.push(`stderr:\n${msg.stderr}`);
-            if (msg.error) parts.push(`error:\n${msg.error}`);
-            if (diags.length) parts.push(diags.map(d => JSON.stringify(d, null, 2)).join("\n\n"));
-            outEl.textContent = parts.join("\n\n") || "Execution failed.";
-          } else {
-            statusEl.textContent = "RAN (WASM)";
-            statusEl.className = "badge-ok";
-            const parts = [];
-            parts.push(msg.stdout ? msg.stdout.trimEnd() : "(no stdout)");
-            if (msg.stderr) parts.push(`stderr:\n${msg.stderr.trimEnd()}`);
-            if (msg.value && msg.value !== "Unit" && msg.value !== "()") {
-              parts.push(`return: ${msg.value}`);
-            }
-            outEl.textContent = parts.join("\n\n");
-          }
-        }
-      });
-      worker.addEventListener("error", (err) => {
-        clearExecTimer();
-        activeReqId = null;
-        statusEl.textContent = "WORKER ERROR";
-        statusEl.className = "badge-err";
-        outEl.textContent = `Worker crashed: ${err.message || err}`;
-      });
-    }
-
-    function dispatch(type, source) {
-      if (!workerReady) {
-        pendingAction = type;
-        statusEl.textContent = "LOADING";
-        statusEl.className = "badge-warn";
-        return;
-      }
-      clearExecTimer();
-      const id = reqSeq++;
-      activeReqId = id;
-      stopBtn.disabled = false;
-      statusEl.textContent = type === "run" ? "RUNNING" : "CHECKING";
-      statusEl.className = "badge-warn";
-      execTimer = setTimeout(() => {
-        if (activeReqId === id) {
-          terminateExecution("Execution timed out after 5s and was terminated.");
-        }
-      }, EXEC_TIMEOUT_MS);
-      worker.postMessage({ type, id, source });
-    }
-
-    function terminateExecution(reason) {
-      clearExecTimer();
-      activeReqId = null;
-      statusEl.textContent = "TERMINATED";
-      statusEl.className = "badge-err";
-      outEl.textContent = reason;
-      spawnWorker();
-    }
-
-    presetEl.addEventListener("change", () => {
-      codeEl.value = PRESETS[presetEl.value];
-      dispatch(wasmCanRun && presetEl.value !== "violation" ? "run" : "check", codeEl.value);
-    });
-    checkBtn.addEventListener("click", () => dispatch("check", codeEl.value));
-    runBtn.addEventListener("click", () => dispatch("run", codeEl.value));
-    stopBtn.addEventListener("click", () => terminateExecution("Execution terminated by user."));
-
-    codeEl.value = PRESETS.recovery;
-    spawnWorker();
-    dispatch("check", codeEl.value);
-  </script>
+  <script src="./app.js" defer></script>
 </body>
 </html>

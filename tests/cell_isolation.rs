@@ -134,7 +134,7 @@ fn query_stars(slug: Text) -> Int needs net:
     res = net.get("http://127.0.0.1:{port}/repos/{{slug}}")
     res.json.get_int("stargazers_count")
 
-fn main():
+fn main() needs net:
     target = "vard-lang/vard"
     job = cell allow [net], timeout 2s, retry 0:
         query_stars(target)

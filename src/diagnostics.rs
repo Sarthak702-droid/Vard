@@ -70,6 +70,14 @@ struct JsonDiagnostic<'a> {
     location: JsonLocation<'a>,
     context: &'a str,
     remediation: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fix: Option<&'a SuggestedFix>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonPos {
+    line: usize,
+    col: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -77,6 +85,23 @@ struct JsonLocation<'a> {
     file: &'a str,
     line: usize,
     col: usize,
+    end: JsonPos,
+}
+
+/// Escapes ASCII C0, DEL, and C1 control characters (keeping `\n` and `\t` intact)
+/// to prevent terminal escape/control injection when rendering diagnostics.
+fn sanitize_terminal_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let code = ch as u32;
+        if (code < 0x20 && ch != '\n' && ch != '\t') || code == 0x7f || (0x80..=0x9f).contains(&code)
+        {
+            out.push_str(&format!("\\x{code:02x}"));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 impl Diagnostic {
@@ -131,6 +156,7 @@ impl Diagnostic {
 
     pub fn to_json_line(&self, source: &str) -> String {
         let (line, col) = byte_offset_to_line_col(source, self.span.start);
+        let (end_line, end_col) = byte_offset_to_line_col(source, self.span.end);
         let status = match self.severity {
             Severity::Error => "error",
             Severity::Warning => "warning",
@@ -143,9 +169,14 @@ impl Diagnostic {
                 file: &self.file,
                 line,
                 col,
+                end: JsonPos {
+                    line: end_line,
+                    col: end_col,
+                },
             },
             context: &self.context,
             remediation: &self.remediation,
+            fix: self.fix.as_ref(),
         };
         serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
     }
@@ -159,9 +190,14 @@ impl Diagnostic {
         while end_byte < source.len() && !source.is_char_boundary(end_byte) {
             end_byte += 1;
         }
-        let start_char = source[..start_byte].chars().count();
-        let end_char = source[..end_byte].chars().count();
-        let total_chars = source.chars().count();
+
+        let safe_prefix = sanitize_terminal_text(&source[..start_byte]);
+        let safe_middle = sanitize_terminal_text(&source[start_byte..end_byte]);
+        let safe_suffix = sanitize_terminal_text(&source[end_byte..]);
+        let start_char = safe_prefix.chars().count();
+        let end_char = start_char + safe_middle.chars().count();
+        let safe_source = format!("{safe_prefix}{safe_middle}{safe_suffix}");
+        let total_chars = safe_source.chars().count();
         let range = if start_char == end_char && total_chars > 0 {
             let safe_end = (start_char + 1).min(total_chars);
             start_char..safe_end
@@ -169,52 +205,61 @@ impl Diagnostic {
             start_char..end_char
         };
 
+        let safe_file = sanitize_terminal_text(&self.file);
+        let safe_message = sanitize_terminal_text(&self.message);
+        let safe_context = sanitize_terminal_text(&self.context);
+        let safe_remediation = sanitize_terminal_text(&self.remediation);
+
         let (kind, accent) = match self.severity {
             Severity::Error => (ReportKind::Error, COLOR_CRIMSON),
             Severity::Warning => (ReportKind::Warning, COLOR_AMBER),
         };
 
-        let mut builder = Report::build(kind, (self.file.as_str(), range.clone()))
+        let mut builder = Report::build(kind, (safe_file.as_str(), range.clone()))
             .with_code(&self.code)
-            .with_message(&self.message)
+            .with_message(&safe_message)
             .with_label(
-                Label::new((self.file.as_str(), range))
-                    .with_message(&self.context)
+                Label::new((safe_file.as_str(), range))
+                    .with_message(&safe_context)
                     .with_color(accent),
             );
 
-        if !self.remediation.is_empty() {
-            builder = builder.with_help(&self.remediation);
+        if !safe_remediation.is_empty() {
+            builder = builder.with_help(&safe_remediation);
         }
         if let Some(fix) = &self.fix {
             builder = builder.with_note(format!(
                 "Auto-fix available (`vard fix {}`): {}",
-                self.file, fix.description
+                safe_file,
+                sanitize_terminal_text(&fix.description)
             ));
         }
 
         let mut out = Vec::new();
         let report = builder.finish();
         if report
-            .write((self.file.as_str(), Source::from(source)), &mut out)
+            .write((safe_file.as_str(), Source::from(safe_source.as_str())), &mut out)
             .is_ok()
         {
             String::from_utf8_lossy(&out).into_owned()
         } else {
             let (line, col) = byte_offset_to_line_col(source, self.span.start);
             format!(
-                "{}[{}]: {} ({}:{}:{})\n  {}\n  help: {}\n",
+                "{}[{}]: {} ({}:{}:{})
+  {}
+  help: {}
+",
                 match self.severity {
                     Severity::Error => "error",
                     Severity::Warning => "warning",
                 },
                 self.code,
-                self.message,
-                self.file,
+                safe_message,
+                safe_file,
                 line,
                 col,
-                self.context,
-                self.remediation
+                safe_context,
+                safe_remediation
             )
         }
     }
@@ -253,8 +298,13 @@ pub fn apply_fixes(source: &str, diagnostics: &[Diagnostic]) -> (String, usize) 
     let mut result = source.to_string();
     let mut applied = 0usize;
     let mut last_start = usize::MAX;
+    let mut last_zero_width_at: Option<usize> = None;
 
     for fix in fixes {
+        let is_zero_width = fix.start == fix.end;
+        if is_zero_width && (last_zero_width_at == Some(fix.start) || fix.start == last_start) {
+            continue;
+        }
         if fix.end <= last_start
             && fix.end <= result.len()
             && fix.start <= fix.end
@@ -263,6 +313,9 @@ pub fn apply_fixes(source: &str, diagnostics: &[Diagnostic]) -> (String, usize) 
         {
             result.replace_range(fix.start..fix.end, &fix.replacement);
             last_start = fix.start;
+            if is_zero_width {
+                last_zero_width_at = Some(fix.start);
+            }
             applied += 1;
         }
     }

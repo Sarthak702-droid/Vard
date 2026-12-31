@@ -3,6 +3,19 @@ use crate::diagnostics::{Diagnostic, Span, SuggestedFix};
 use crate::manifest::{extract_url_host, CapabilityPolicy};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+const MAX_TYPE_DEPTH: usize = 128;
+const BUILTIN_FNS: &[&str] = &[
+    "print",
+    "len",
+    "text",
+    "int",
+    "float",
+    "range",
+    "Ok",
+    "Broken",
+    "CellError",
+];
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ty {
     Int,
@@ -92,6 +105,14 @@ enum CapContext {
     },
 }
 
+struct PendingFnFix {
+    name: String,
+    first_diag_idx: usize,
+    missing_caps: BTreeSet<Capability>,
+    header_colon_pos: usize,
+    needs_meta: Option<NeedsClauseMeta>,
+}
+
 pub struct CheckResult {
     pub diagnostics: Vec<Diagnostic>,
     pub fn_caps: BTreeMap<String, BTreeSet<Capability>>,
@@ -118,12 +139,14 @@ pub fn check_with_policy(
         functions: HashMap::new(),
         scopes: vec![HashMap::new()],
         cap_stack: vec![CapContext::TopLevel],
+        pending_fn_fixes: BTreeMap::new(),
         loop_depth: 0,
         current_return: None,
         diagnostics: Vec::new(),
     };
     checker.collect_declarations(program);
     checker.check_program(program);
+    checker.flush_pending_fn_fixes();
 
     let fn_caps = checker
         .functions
@@ -154,16 +177,37 @@ struct Checker {
     functions: HashMap<String, FnSig>,
     scopes: Vec<HashMap<String, Binding>>,
     cap_stack: Vec<CapContext>,
+    /// Coalesced missing-capability auto-fixes keyed by function header anchor offset.
+    pending_fn_fixes: BTreeMap<usize, PendingFnFix>,
     loop_depth: usize,
     current_return: Option<Ty>,
     diagnostics: Vec<Diagnostic>,
 }
 
+fn assign_root_ident(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Ident(name) => Some(name.as_str()),
+        ExprKind::Index { object, .. } | ExprKind::Member { object, .. } => {
+            assign_root_ident(object)
+        }
+        _ => None,
+    }
+}
+
 impl Checker {
     fn resolve_type(&self, te: &TypeExpr) -> Ty {
+        self.resolve_type_depth(te, 0)
+    }
+
+    fn resolve_type_depth(&self, te: &TypeExpr, depth: usize) -> Ty {
+        if depth >= MAX_TYPE_DEPTH {
+            return Ty::Unknown;
+        }
         match te {
             TypeExpr::Unit => Ty::Unit,
-            TypeExpr::Optional(inner) => Ty::Optional(Box::new(self.resolve_type(inner))),
+            TypeExpr::Optional(inner) => {
+                Ty::Optional(Box::new(self.resolve_type_depth(inner, depth + 1)))
+            }
             TypeExpr::Named(name) => match name.as_str() {
                 "Int" => Ty::Int,
                 "Float" => Ty::Float,
@@ -181,21 +225,73 @@ impl Checker {
             },
             TypeExpr::Generic(name, args) => match name.as_str() {
                 "List" => {
-                    let inner = args.first().map(|a| self.resolve_type(a)).unwrap_or(Ty::Unknown);
+                    let inner = args
+                        .first()
+                        .map(|a| self.resolve_type_depth(a, depth + 1))
+                        .unwrap_or(Ty::Unknown);
                     Ty::List(Box::new(inner))
                 }
                 "Map" => {
-                    let k = args.first().map(|a| self.resolve_type(a)).unwrap_or(Ty::Unknown);
-                    let v = args.get(1).map(|a| self.resolve_type(a)).unwrap_or(Ty::Unknown);
+                    let k = args
+                        .first()
+                        .map(|a| self.resolve_type_depth(a, depth + 1))
+                        .unwrap_or(Ty::Unknown);
+                    let v = args
+                        .get(1)
+                        .map(|a| self.resolve_type_depth(a, depth + 1))
+                        .unwrap_or(Ty::Unknown);
                     Ty::Map(Box::new(k), Box::new(v))
                 }
                 "Result" => {
-                    let ok = args.first().map(|a| self.resolve_type(a)).unwrap_or(Ty::Unknown);
-                    let err = args.get(1).map(|a| self.resolve_type(a)).unwrap_or(Ty::CellError);
+                    let ok = args
+                        .first()
+                        .map(|a| self.resolve_type_depth(a, depth + 1))
+                        .unwrap_or(Ty::Unknown);
+                    let err = args
+                        .get(1)
+                        .map(|a| self.resolve_type_depth(a, depth + 1))
+                        .unwrap_or(Ty::CellError);
                     Ty::Result(Box::new(ok), Box::new(err))
                 }
                 _ => Ty::Unknown,
             },
+        }
+    }
+
+    fn unify_types(&self, a: &Ty, b: &Ty) -> Option<Ty> {
+        if *a == Ty::Unknown {
+            return Some(b.clone());
+        }
+        if *b == Ty::Unknown {
+            return Some(a.clone());
+        }
+        if a == b {
+            return Some(a.clone());
+        }
+        match (a, b) {
+            (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => Some(Ty::Float),
+            (Ty::None, Ty::Optional(inner)) | (Ty::Optional(inner), Ty::None) => {
+                Some(Ty::Optional(inner.clone()))
+            }
+            (Ty::None, other) | (other, Ty::None) => Some(Ty::Optional(Box::new(other.clone()))),
+            (Ty::Optional(inner), other) | (other, Ty::Optional(inner)) => {
+                self.unify_types(inner, other)
+                    .map(|u| Ty::Optional(Box::new(u)))
+            }
+            (Ty::List(x), Ty::List(y)) => {
+                self.unify_types(x, y).map(|u| Ty::List(Box::new(u)))
+            }
+            (Ty::Map(k1, v1), Ty::Map(k2, v2)) => {
+                let ku = self.unify_types(k1, k2)?;
+                let vu = self.unify_types(v1, v2)?;
+                Some(Ty::Map(Box::new(ku), Box::new(vu)))
+            }
+            (Ty::Result(o1, e1), Ty::Result(o2, e2)) => {
+                let ou = self.unify_types(o1, o2)?;
+                let eu = self.unify_types(e1, e2)?;
+                Some(Ty::Result(Box::new(ou), Box::new(eu)))
+            }
+            _ => None,
         }
     }
 
@@ -235,25 +331,88 @@ impl Checker {
             }
         }
 
-        // Second pass: resolve field types & variants.
+        // Second pass: validate and resolve field types & variants (keep first declaration only).
+        let mut seen_records: BTreeSet<String> = BTreeSet::new();
+        let mut seen_choices: BTreeSet<String> = BTreeSet::new();
         for item in &program.items {
             match item {
                 Item::RecordDecl(r) => {
-                    let fields: Vec<(String, Ty)> = r
-                        .fields
-                        .iter()
-                        .map(|f| (f.name.clone(), self.resolve_type(&f.type_ann)))
-                        .collect();
+                    if !self.records.contains_key(&r.name) || !seen_records.insert(r.name.clone()) {
+                        continue;
+                    }
+                    let mut seen_fields: BTreeSet<String> = BTreeSet::new();
+                    let mut fields: Vec<(String, Ty)> = Vec::new();
+                    for f in &r.fields {
+                        if !seen_fields.insert(f.name.clone()) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0308",
+                                format!("Duplicate field '{}' in record '{}'", f.name, r.name),
+                                &self.file,
+                                f.span,
+                                format!("Record '{}' already defines field '{}'.", r.name, f.name),
+                                "Rename or remove the duplicate field.",
+                            ));
+                            continue;
+                        }
+                        self.validate_type_expr(&f.type_ann, f.span);
+                        fields.push((f.name.clone(), self.resolve_type(&f.type_ann)));
+                    }
                     self.records.insert(r.name.clone(), fields);
                 }
                 Item::ChoiceDecl(c) => {
+                    if !self.choices.contains_key(&c.name) || !seen_choices.insert(c.name.clone()) {
+                        continue;
+                    }
                     let mut vars = Vec::new();
                     for v in &c.variants {
-                        let fields: Vec<(String, Ty)> = v
-                            .fields
-                            .iter()
-                            .map(|f| (f.name.clone(), self.resolve_type(&f.type_ann)))
-                            .collect();
+                        if matches!(v.name.as_str(), "Ok" | "Broken") {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0308",
+                                format!("Cannot redefine built-in variant '{}'", v.name),
+                                &self.file,
+                                v.span,
+                                format!("'{}' is reserved for built-in Result values.", v.name),
+                                "Choose a different variant name.",
+                            ));
+                            continue;
+                        }
+                        if let Some((prev_choice, _)) = self.variants.get(&v.name) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0308",
+                                format!("Duplicate variant '{}'", v.name),
+                                &self.file,
+                                v.span,
+                                format!(
+                                    "Variant '{}' is already defined in choice '{}'.",
+                                    v.name, prev_choice
+                                ),
+                                "Variant names must be unique across choices in a module.",
+                            ));
+                            continue;
+                        }
+                        let mut seen_fields: BTreeSet<String> = BTreeSet::new();
+                        let mut fields: Vec<(String, Ty)> = Vec::new();
+                        for f in &v.fields {
+                            if !seen_fields.insert(f.name.clone()) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0308",
+                                    format!(
+                                        "Duplicate field '{}' in variant '{}'",
+                                        f.name, v.name
+                                    ),
+                                    &self.file,
+                                    f.span,
+                                    format!(
+                                        "Variant '{}' already defines field '{}'.",
+                                        v.name, f.name
+                                    ),
+                                    "Rename or remove the duplicate field.",
+                                ));
+                                continue;
+                            }
+                            self.validate_type_expr(&f.type_ann, f.span);
+                            fields.push((f.name.clone(), self.resolve_type(&f.type_ann)));
+                        }
                         self.variants
                             .insert(v.name.clone(), (c.name.clone(), fields.clone()));
                         vars.push((v.name.clone(), fields));
@@ -267,6 +426,17 @@ impl Checker {
         // Third pass: collect function signatures.
         for item in &program.items {
             if let Item::FnDecl(f) = item {
+                if BUILTIN_FNS.contains(&f.name.as_str()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0308",
+                        format!("Cannot redefine built-in '{}'", f.name),
+                        &self.file,
+                        f.name_span,
+                        format!("'{}' shadows a built-in function or constructor.", f.name),
+                        "Rename the function to avoid shadowing built-ins.",
+                    ));
+                    continue;
+                }
                 if self.functions.contains_key(&f.name) {
                     self.diagnostics.push(Diagnostic::error(
                         "E0308",
@@ -311,13 +481,37 @@ impl Checker {
     }
 
     fn validate_type_expr(&mut self, te: &TypeExpr, span: Span) {
+        self.validate_type_expr_depth(te, span, 0);
+    }
+
+    fn validate_type_expr_depth(&mut self, te: &TypeExpr, span: Span, depth: usize) {
+        if depth >= MAX_TYPE_DEPTH {
+            self.diagnostics.push(Diagnostic::error(
+                "E0302",
+                format!("Type nesting exceeds maximum depth ({MAX_TYPE_DEPTH})"),
+                &self.file,
+                span,
+                "Deeply nested type annotations cannot be validated safely.",
+                "Simplify or flatten the type annotation.",
+            ));
+            return;
+        }
         match te {
             TypeExpr::Unit => {}
-            TypeExpr::Optional(inner) => self.validate_type_expr(inner, span),
+            TypeExpr::Optional(inner) => self.validate_type_expr_depth(inner, span, depth + 1),
             TypeExpr::Named(name) => {
                 let known = matches!(
                     name.as_str(),
-                    "Int" | "Float" | "Text" | "Bool" | "Unit" | "List" | "Map" | "Json" | "Response" | "CellError"
+                    "Int"
+                        | "Float"
+                        | "Text"
+                        | "Bool"
+                        | "Unit"
+                        | "List"
+                        | "Map"
+                        | "Json"
+                        | "Response"
+                        | "CellError"
                 ) || self.records.contains_key(name)
                     || self.choices.contains_key(name);
                 if !known {
@@ -332,19 +526,101 @@ impl Checker {
                 }
             }
             TypeExpr::Generic(name, args) => {
-                if !matches!(name.as_str(), "List" | "Map" | "Result") {
-                    self.diagnostics.push(Diagnostic::error(
-                        "E0302",
-                        format!("Unknown generic type '{name}'"),
-                        &self.file,
-                        span,
-                        format!("Generic type '{name}' is not supported."),
-                        "Use List[T], Map[K, V], or Result[T, E].",
-                    ));
+                match name.as_str() {
+                    "List" => {
+                        if args.len() != 1 {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0302",
+                                format!("Generic type 'List' expects 1 type argument, got {}", args.len()),
+                                &self.file,
+                                span,
+                                "List takes a single element type argument.",
+                                "Use `List[T]`.",
+                            ));
+                        }
+                    }
+                    "Map" => {
+                        if args.len() != 2 {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0302",
+                                format!("Generic type 'Map' expects 2 type arguments, got {}", args.len()),
+                                &self.file,
+                                span,
+                                "Map takes a key type and a value type argument.",
+                                "Use `Map[K, V]`.",
+                            ));
+                        }
+                    }
+                    "Result" => {
+                        if args.is_empty() || args.len() > 2 {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0302",
+                                format!("Generic type 'Result' expects 1 or 2 type arguments, got {}", args.len()),
+                                &self.file,
+                                span,
+                                "Result takes an ok type and optional error type argument.",
+                                "Use `Result[T, E]`.",
+                            ));
+                        }
+                    }
+                    _ => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0302",
+                            format!("Unknown generic type '{name}'"),
+                            &self.file,
+                            span,
+                            format!("Generic type '{name}' is not supported."),
+                            "Use List[T], Map[K, V], or Result[T, E].",
+                        ));
+                    }
                 }
                 for a in args {
-                    self.validate_type_expr(a, span);
+                    self.validate_type_expr_depth(a, span, depth + 1);
                 }
+            }
+        }
+    }
+
+    fn flush_pending_fn_fixes(&mut self) {
+        let pending = std::mem::take(&mut self.pending_fn_fixes);
+        for (_, fix_info) in pending {
+            if fix_info.missing_caps.is_empty() {
+                continue;
+            }
+            let mut sorted: Vec<&'static str> =
+                fix_info.missing_caps.iter().map(|c| c.as_str()).collect();
+            sorted.sort_unstable();
+            let caps_str = sorted.join(", ");
+
+            let replacement = if let Some(meta) = fix_info.needs_meta {
+                if !meta.non_empty {
+                    caps_str.clone()
+                } else if meta.trailing_comma {
+                    format!(" {caps_str}")
+                } else {
+                    format!(", {caps_str}")
+                }
+            } else {
+                format!(" needs {caps_str}")
+            };
+
+            let insert_pos = fix_info
+                .needs_meta
+                .map(|m| m.insert_pos)
+                .unwrap_or(fix_info.header_colon_pos);
+            let description = if fix_info.needs_meta.is_some() {
+                format!("Add '{caps_str}' to `needs` clause of '{}'", fix_info.name)
+            } else {
+                format!("Add `needs {caps_str}` to function '{}'", fix_info.name)
+            };
+
+            if let Some(diag) = self.diagnostics.get_mut(fix_info.first_diag_idx) {
+                diag.fix = Some(SuggestedFix {
+                    start: insert_pos,
+                    end: insert_pos,
+                    replacement,
+                    description,
+                });
             }
         }
     }
@@ -356,8 +632,9 @@ impl Checker {
                 let has_drive_prefix = module.len() >= 2
                     && module.as_bytes()[0].is_ascii_alphabetic()
                     && module.as_bytes()[1] == b':';
+                let has_parent_traversal = module.split(['/', '\\']).any(|seg| seg == "..");
                 let unsafe_import = module.is_empty()
-                    || module.contains("..")
+                    || has_parent_traversal
                     || module.starts_with('/')
                     || module.starts_with('\\')
                     || module.contains('\\')
@@ -381,9 +658,13 @@ impl Checker {
                 self.check_stmt(stmt);
             }
         }
-        // Check function bodies.
+        // Check function bodies (skip duplicates and shadowed built-ins).
+        let mut seen_fns: BTreeSet<String> = BTreeSet::new();
         for item in &program.items {
             if let Item::FnDecl(f) = item {
+                if BUILTIN_FNS.contains(&f.name.as_str()) || !seen_fns.insert(f.name.clone()) {
+                    continue;
+                }
                 self.check_fn_decl(f);
             }
         }
@@ -412,9 +693,63 @@ impl Checker {
         None
     }
 
+    fn stmt_always_returns(&self, stmt: &Stmt) -> bool {
+        match &stmt.kind {
+            StmtKind::Return(_) => true,
+            StmtKind::If {
+                then_body,
+                elifs,
+                else_body: Some(eb),
+                ..
+            } => {
+                self.block_always_returns(then_body)
+                    && elifs.iter().all(|(_, b)| self.block_always_returns(b))
+                    && self.block_always_returns(eb)
+            }
+            StmtKind::Expr(e) => {
+                if let ExprKind::When { arms, .. } = &e.kind {
+                    !arms.is_empty() && arms.iter().all(|a| self.block_always_returns(&a.body))
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn block_always_returns(&self, stmts: &[Stmt]) -> bool {
+        stmts.iter().any(|s| self.stmt_always_returns(s))
+    }
+
     fn check_fn_decl(&mut self, f: &FnDecl) {
-        self.push_scope();
+        // First validate params and check default expressions in the OUTER scope
+        // so defaults cannot reference earlier or later parameters.
+        let mut seen_params: BTreeSet<String> = BTreeSet::new();
+        let mut seen_default = false;
+        let mut param_bindings: Vec<(String, Ty)> = Vec::new();
         for p in &f.params {
+            if !seen_params.insert(p.name.clone()) {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0308",
+                    format!("Duplicate parameter '{}' in function '{}'", p.name, f.name),
+                    &self.file,
+                    p.span,
+                    format!("Function '{}' already has a parameter named '{}'.", f.name, p.name),
+                    "Rename or remove the duplicate parameter.",
+                ));
+            }
+            if p.default.is_some() {
+                seen_default = true;
+            } else if seen_default {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0305",
+                    format!("Required parameter '{}' after default parameter", p.name),
+                    &self.file,
+                    p.span,
+                    "Required parameters must appear before parameters with default values.",
+                    "Move required parameters before defaulted parameters or add a default value.",
+                ));
+            }
             if let Some(t) = &p.type_ann {
                 self.validate_type_expr(t, p.span);
             }
@@ -436,7 +771,15 @@ impl Checker {
                     ));
                 }
             }
-            self.define(p.name.clone(), pty, false);
+            param_bindings.push((p.name.clone(), pty));
+        }
+
+        self.push_scope();
+        let mut defined_params: BTreeSet<String> = BTreeSet::new();
+        for (pname, pty) in param_bindings {
+            if defined_params.insert(pname.clone()) {
+                self.define(pname, pty, false);
+            }
         }
 
         // Validate declared needs against manifest policy
@@ -481,16 +824,7 @@ impl Checker {
 
         if ret_ty != Ty::Unit && !f.body.is_empty() && !body_ty.is_compatible(&ret_ty) {
             let last_span = f.body.last().map(|s| s.span).unwrap_or(f.span);
-            // Skip error if the last statement is a return (already checked) or an if with returns
-            let last_is_control = matches!(
-                f.body.last().map(|s| &s.kind),
-                Some(StmtKind::Return(_))
-                    | Some(StmtKind::If {
-                        else_body: Some(_),
-                        ..
-                    })
-            );
-            if !last_is_control {
+            if !self.block_always_returns(&f.body) {
                 self.diagnostics.push(Diagnostic::error(
                     "E0307",
                     format!("Return type mismatch in function '{}'", f.name),
@@ -520,6 +854,89 @@ impl Checker {
         last
     }
 
+    fn check_assign_op(
+        &mut self,
+        op: AssignOp,
+        target_ty: &Ty,
+        value_ty: &Ty,
+        span: Span,
+        target_desc: &str,
+    ) {
+        if *target_ty == Ty::Unknown || *value_ty == Ty::Unknown {
+            return;
+        }
+        match op {
+            AssignOp::Assign => {
+                if !value_ty.is_compatible(target_ty) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0301",
+                        format!("Type mismatch assigning to {target_desc}"),
+                        &self.file,
+                        span,
+                        format!(
+                            "Target {target_desc} has type {}, cannot assign {}.",
+                            target_ty.display(),
+                            value_ty.display()
+                        ),
+                        format!("Assign a value of type {}.", target_ty.display()),
+                    ));
+                }
+            }
+            AssignOp::AddAssign => {
+                let ok = match (target_ty, value_ty) {
+                    (Ty::Int, Ty::Int)
+                    | (Ty::Float, Ty::Float)
+                    | (Ty::Float, Ty::Int)
+                    | (Ty::Text, Ty::Text) => true,
+                    (Ty::List(a), Ty::List(b)) => b.is_compatible(a),
+                    _ => false,
+                };
+                if !ok {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0301",
+                        format!("Invalid '+=' operands for {target_desc}"),
+                        &self.file,
+                        span,
+                        format!(
+                            "Cannot apply '+=' with {} to {} of type {}.",
+                            value_ty.display(),
+                            target_desc,
+                            target_ty.display()
+                        ),
+                        format!("Use a compatible value for '+=' with {}.", target_ty.display()),
+                    ));
+                }
+            }
+            AssignOp::SubAssign | AssignOp::MulAssign | AssignOp::DivAssign => {
+                let ok = matches!(
+                    (target_ty, value_ty),
+                    (Ty::Int, Ty::Int) | (Ty::Float, Ty::Float) | (Ty::Float, Ty::Int)
+                );
+                if !ok {
+                    let sym = match op {
+                        AssignOp::SubAssign => "-=",
+                        AssignOp::MulAssign => "*=",
+                        AssignOp::DivAssign => "/=",
+                        _ => "=",
+                    };
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0301",
+                        format!("Invalid '{sym}' operands for {target_desc}"),
+                        &self.file,
+                        span,
+                        format!(
+                            "Cannot apply '{sym}' with {} to {} of type {}.",
+                            value_ty.display(),
+                            target_desc,
+                            target_ty.display()
+                        ),
+                        "Compound arithmetic assignment requires numeric operands.",
+                    ));
+                }
+            }
+        }
+    }
+
     fn check_stmt(&mut self, stmt: &Stmt) -> Ty {
         match &stmt.kind {
             StmtKind::Let {
@@ -530,6 +947,7 @@ impl Checker {
             } => {
                 let vty = self.check_expr(value);
                 let final_ty = if let Some(ann) = type_ann {
+                    self.validate_type_expr(ann, stmt.span);
                     let expected = self.resolve_type(ann);
                     if !vty.is_compatible(&expected) {
                         self.diagnostics.push(Diagnostic::error(
@@ -562,21 +980,14 @@ impl Checker {
                                     format!("'{name}' is immutable by default in Vard."),
                                     format!("Declare it as mutable with `var {name} = ...` or bind a new name."),
                                 ));
-                            } else if *op == AssignOp::Assign
-                                && !vty.is_compatible(&existing.ty)
-                            {
-                                self.diagnostics.push(Diagnostic::error(
-                                    "E0301",
-                                    format!("Type mismatch assigning to '{name}'"),
-                                    &self.file,
+                            } else {
+                                self.check_assign_op(
+                                    *op,
+                                    &existing.ty,
+                                    &vty,
                                     value.span,
-                                    format!(
-                                        "Variable '{name}' has type {}, cannot assign {}.",
-                                        existing.ty.display(),
-                                        vty.display()
-                                    ),
-                                    format!("Assign a value of type {}.", existing.ty.display()),
-                                ));
+                                    &format!("'{name}'"),
+                                );
                             }
                         } else if *op == AssignOp::Assign {
                             // First assignment creates an immutable binding!
@@ -593,39 +1004,144 @@ impl Checker {
                         }
                     }
                     AssignTarget::Index { object, index } => {
-                        if let ExprKind::Ident(name) = &object.kind {
-                            if let Some(existing) = self.lookup(name) {
+                        if let Some(root) = assign_root_ident(object) {
+                            let root = root.to_string();
+                            if let Some(existing) = self.lookup(&root) {
                                 if !existing.mutable {
                                     self.diagnostics.push(Diagnostic::error(
                                         "E0303",
-                                        format!("Cannot mutate index of immutable binding '{name}'"),
+                                        format!("Cannot mutate index of immutable binding '{root}'"),
                                         &self.file,
                                         stmt.span,
-                                        format!("'{name}' is immutable by default in Vard."),
-                                        format!("Declare it as mutable with `var {name} = ...` before mutating elements."),
+                                        format!("'{root}' is immutable by default in Vard."),
+                                        format!("Declare it as mutable with `var {root} = ...` before mutating elements."),
                                     ));
                                 }
                             }
                         }
-                        let _ = self.check_expr(object);
-                        let _ = self.check_expr(index);
+                        let obj_ty = self.check_expr(object);
+                        let idx_ty = self.check_expr(index);
+                        let target_ty = match obj_ty {
+                            Ty::List(elem) => {
+                                if idx_ty != Ty::Unknown && idx_ty != Ty::Int {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0301",
+                                        "List index must be Int",
+                                        &self.file,
+                                        index.span,
+                                        format!("Expected Int index, found {}.", idx_ty.display()),
+                                        "Use an integer index.",
+                                    ));
+                                }
+                                *elem
+                            }
+                            Ty::Map(k, v) => {
+                                if idx_ty != Ty::Unknown
+                                    && *k != Ty::Unknown
+                                    && !idx_ty.is_compatible(&k)
+                                {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0301",
+                                        "Map key type mismatch",
+                                        &self.file,
+                                        index.span,
+                                        format!(
+                                            "Expected {} key, found {}.",
+                                            k.display(),
+                                            idx_ty.display()
+                                        ),
+                                        format!("Use a key of type {}.", k.display()),
+                                    ));
+                                }
+                                *v
+                            }
+                            Ty::Text => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0301",
+                                    "Cannot assign into immutable Text value",
+                                    &self.file,
+                                    stmt.span,
+                                    "Text values are immutable and do not support index assignment.",
+                                    "Construct a new Text value instead.",
+                                ));
+                                Ty::Unknown
+                            }
+                            Ty::Unknown => Ty::Unknown,
+                            other => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0301",
+                                    format!("Type {} is not index-assignable", other.display()),
+                                    &self.file,
+                                    stmt.span,
+                                    "Only List and Map values support index assignment.",
+                                    "Assign to a List or Map element instead.",
+                                ));
+                                Ty::Unknown
+                            }
+                        };
+                        self.check_assign_op(*op, &target_ty, &vty, value.span, "indexed element");
                     }
                     AssignTarget::Member { object, field } => {
-                        let obj_ty = self.check_expr(object);
-                        if let Ty::Record(rname) = obj_ty {
-                            if let Some(fields) = self.records.get(&rname) {
-                                if !fields.iter().any(|(n, _)| n == field) {
+                        if let Some(root) = assign_root_ident(object) {
+                            let root = root.to_string();
+                            if let Some(existing) = self.lookup(&root) {
+                                if !existing.mutable {
                                     self.diagnostics.push(Diagnostic::error(
-                                        "E0306",
-                                        format!("Unknown field '{field}' on record '{rname}'"),
+                                        "E0303",
+                                        format!("Cannot mutate field of immutable binding '{root}'"),
                                         &self.file,
                                         stmt.span,
-                                        format!("Record '{rname}' has no field named '{field}'."),
-                                        "Check the record definition for valid field names.",
+                                        format!("'{root}' is immutable by default in Vard."),
+                                        format!("Declare it as mutable with `var {root} = ...` before mutating fields."),
                                     ));
                                 }
                             }
                         }
+                        let obj_ty = self.check_expr(object);
+                        let target_ty = match obj_ty {
+                            Ty::Record(rname) => {
+                                if let Some(fields) = self.records.get(&rname) {
+                                    if let Some((_, fty)) = fields.iter().find(|(n, _)| n == field)
+                                    {
+                                        fty.clone()
+                                    } else {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            "E0306",
+                                            format!("Unknown field '{field}' on record '{rname}'"),
+                                            &self.file,
+                                            stmt.span,
+                                            format!("Record '{rname}' has no field named '{field}'."),
+                                            "Check the record definition for valid field names.",
+                                        ));
+                                        Ty::Unknown
+                                    }
+                                } else {
+                                    Ty::Unknown
+                                }
+                            }
+                            Ty::Unknown => Ty::Unknown,
+                            other => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0306",
+                                    format!(
+                                        "Cannot assign field '{field}' on type {}",
+                                        other.display()
+                                    ),
+                                    &self.file,
+                                    stmt.span,
+                                    "Field assignment is only supported on record values.",
+                                    "Ensure the target expression evaluates to a record.",
+                                ));
+                                Ty::Unknown
+                            }
+                        };
+                        self.check_assign_op(
+                            *op,
+                            &target_ty,
+                            &vty,
+                            value.span,
+                            &format!("field '{field}'"),
+                        );
                     }
                 }
                 Ty::Unit
@@ -680,8 +1196,11 @@ impl Checker {
                     ));
                 }
                 self.push_scope();
-                let mut result = self.check_block(then_body);
+                let then_ty = self.check_block(then_body);
                 self.pop_scope();
+                let then_returns = self.block_always_returns(then_body);
+
+                let mut elif_results = Vec::new();
                 for (ec, eb) in elifs {
                     let ecty = self.check_expr(ec);
                     if ecty != Ty::Unknown && ecty != Ty::Bool {
@@ -695,20 +1214,59 @@ impl Checker {
                         ));
                     }
                     self.push_scope();
-                    let _ = self.check_block(eb);
-                    self.pop_scope();
-                }
-                if let Some(eb) = else_body {
-                    self.push_scope();
                     let ety = self.check_block(eb);
                     self.pop_scope();
-                    if result == Ty::Unit {
-                        result = ety;
+                    elif_results.push((ety, ec.span, self.block_always_returns(eb)));
+                }
+
+                if let Some(eb) = else_body {
+                    self.push_scope();
+                    let else_ty = self.check_block(eb);
+                    self.pop_scope();
+                    let else_returns = self.block_always_returns(eb);
+
+                    let mut result = Ty::Unit;
+                    let mut saw_unit = false;
+                    let mut branches: Vec<(Ty, Span, bool)> = Vec::with_capacity(elif_results.len() + 2);
+                    branches.push((then_ty, cond.span, then_returns));
+                    branches.extend(elif_results);
+                    branches.push((else_ty, stmt.span, else_returns));
+
+                    for (bty, bspan, brets) in branches {
+                        if brets {
+                            continue;
+                        }
+                        if bty == Ty::Unit {
+                            saw_unit = true;
+                            continue;
+                        }
+                        if result == Ty::Unit {
+                            result = bty;
+                        } else if let Some(u) = self.unify_types(&result, &bty) {
+                            result = u;
+                        } else {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0301",
+                                "Incompatible 'if' branch types",
+                                &self.file,
+                                bspan,
+                                format!(
+                                    "This branch evaluates to {}, expected {}.",
+                                    bty.display(),
+                                    result.display()
+                                ),
+                                "Return compatible types from all `if`/`elif`/`else` branches.",
+                            ));
+                        }
+                    }
+                    if saw_unit {
+                        Ty::Unit
+                    } else {
+                        result
                     }
                 } else {
-                    result = Ty::Unit;
+                    Ty::Unit
                 }
-                result
             }
             StmtKind::For { var, iter, body } => {
                 let ity = self.check_expr(iter);
@@ -767,45 +1325,51 @@ impl Checker {
                 format!("Capability '{}' denied by vard.toml", cap.as_str()),
                 &self.file,
                 span,
-                format!("{action_desc} requires '{}' capability, which is blocked by vard.toml.", cap.as_str()),
-                format!("Add \"{}\" to `[capabilities] allow = [...]` in vard.toml.", cap.as_str()),
+                format!(
+                    "{action_desc} requires '{}' capability, which is blocked by vard.toml.",
+                    cap.as_str()
+                ),
+                format!(
+                    "Add \"{}\" to `[capabilities] allow = [...]` in vard.toml.",
+                    cap.as_str()
+                ),
             ));
             return;
         }
 
-        let ctx = self.cap_stack.last().cloned().unwrap_or(CapContext::TopLevel);
-        match ctx {
-            CapContext::Function {
-                name,
-                caps,
-                header_colon_pos,
-                needs_meta,
-            } => {
-                if !caps.contains(&cap) {
-                    let fix = if let Some(meta) = needs_meta {
-                        let replacement = if !meta.non_empty {
-                            cap.as_str().to_string()
-                        } else if meta.trailing_comma {
-                            format!(" {}", cap.as_str())
-                        } else {
-                            format!(", {}", cap.as_str())
-                        };
-                        SuggestedFix {
-                            start: meta.insert_pos,
-                            end: meta.insert_pos,
-                            replacement,
-                            description: format!("Add '{}' to `needs` clause of '{name}'", cap.as_str()),
-                        }
-                    } else {
-                        SuggestedFix {
-                            start: header_colon_pos,
-                            end: header_colon_pos,
-                            replacement: format!(" needs {}", cap.as_str()),
-                            description: format!("Add `needs {}` to function '{name}'", cap.as_str()),
-                        }
-                    };
-                    self.diagnostics.push(
-                        Diagnostic::error(
+        let frames = self.cap_stack.clone();
+        let mut saw_boundary = false;
+        for ctx in frames.iter().rev() {
+            match ctx {
+                CapContext::Cell { caps } => {
+                    saw_boundary = true;
+                    if !caps.contains(&cap) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0405",
+                            "Capability not granted to cell",
+                            &self.file,
+                            span,
+                            format!(
+                                "{action_desc} requires '{}', but this cell does not allow it.",
+                                cap.as_str()
+                            ),
+                            format!(
+                                "Add '{}' to the enclosing `cell allow [...]` list.",
+                                cap.as_str()
+                            ),
+                        ));
+                    }
+                }
+                CapContext::Function {
+                    name,
+                    caps,
+                    header_colon_pos,
+                    needs_meta,
+                } => {
+                    saw_boundary = true;
+                    if !caps.contains(&cap) {
+                        let diag_idx = self.diagnostics.len();
+                        self.diagnostics.push(Diagnostic::error(
                             "E0401",
                             "Undeclared capability access",
                             &self.file,
@@ -816,49 +1380,50 @@ impl Checker {
                                 cap.as_str(),
                                 cap.as_str()
                             ),
-                        )
-                        .with_fix(fix),
-                    );
+                        ));
+                        let entry = self
+                            .pending_fn_fixes
+                            .entry(*header_colon_pos)
+                            .or_insert_with(|| PendingFnFix {
+                                name: name.clone(),
+                                first_diag_idx: diag_idx,
+                                missing_caps: BTreeSet::new(),
+                                header_colon_pos: *header_colon_pos,
+                                needs_meta: *needs_meta,
+                            });
+                        entry.missing_caps.insert(cap);
+                    }
                 }
+                CapContext::TopLevel => {}
             }
-            CapContext::Cell { caps, .. } => {
-                if !caps.contains(&cap) {
-                    self.diagnostics.push(Diagnostic::error(
-                        "E0405",
-                        "Capability not granted to cell",
-                        &self.file,
-                        span,
-                        format!(
-                            "{action_desc} requires '{}', but this cell does not allow it.",
-                            cap.as_str()
-                        ),
-                        format!("Add '{}' to the enclosing `cell allow [...]` list.", cap.as_str()),
-                    ));
-                }
-            }
-            CapContext::TopLevel => {
-                self.diagnostics.push(Diagnostic::error(
-                    "E0401",
-                    "Undeclared capability access",
-                    &self.file,
-                    span,
-                    format!("{action_desc} requires '{}' capability.", cap.as_str()),
-                    format!(
-                        "Wrap this call in `cell allow [{}]:` or move it inside a function declaring `needs {}`.",
-                        cap.as_str(),
-                        cap.as_str()
-                    ),
-                ));
-            }
+        }
+
+        if !saw_boundary {
+            self.diagnostics.push(Diagnostic::error(
+                "E0401",
+                "Undeclared capability access",
+                &self.file,
+                span,
+                format!("{action_desc} requires '{}' capability.", cap.as_str()),
+                format!(
+                    "Wrap this call in `cell allow [{}]:` or move it inside a function declaring `needs {}`.",
+                    cap.as_str(),
+                    cap.as_str()
+                ),
+            ));
         }
     }
 
-    fn check_url_policy(&mut self, args: &[CallArg], span: Span) {
+    fn check_url_policy(&mut self, args: &[CallArg], url_index: usize, span: Span) {
         if !self.policy.net_host_restricted {
             return;
         }
-        if let Some(first) = args.first() {
-            if let ExprKind::Text(url) = &first.value.kind {
+        let url_arg = args
+            .iter()
+            .find(|a| a.name.as_deref() == Some("url"))
+            .or_else(|| args.get(url_index).filter(|a| a.name.is_none()));
+        if let Some(arg) = url_arg {
+            if let ExprKind::Text(url) = &arg.value.kind {
                 if let Some(host) = extract_url_host(url) {
                     if !self.policy.permits_host(&host) {
                         let allowed: Vec<_> =
@@ -872,7 +1437,9 @@ impl Checker {
                                 "Manifest allows only [{}], not '{host}'.",
                                 allowed.join(", ")
                             ),
-                            format!("Add \"net:{host}\" to `allow` in vard.toml if this host is trusted."),
+                            format!(
+                                "Add \"net:{host}\" to `allow` in vard.toml if this host is trusted."
+                            ),
                         ));
                     }
                 }
@@ -904,8 +1471,14 @@ impl Checker {
                         format!("Path '{p}' denied by scoped '{}' policy", cap.as_str()),
                         &self.file,
                         span,
-                        format!("Manifest restricts '{}' paths and '{p}' is outside allowed roots.", cap.as_str()),
-                        format!("Add an allowed directory root such as \"{}:./data\" in vard.toml.", cap.as_str()),
+                        format!(
+                            "Manifest restricts '{}' paths and '{p}' is outside allowed roots.",
+                            cap.as_str()
+                        ),
+                        format!(
+                            "Add an allowed directory root such as \"{}:./data\" in vard.toml.",
+                            cap.as_str()
+                        ),
                     ));
                 }
             }
@@ -936,6 +1509,16 @@ impl Checker {
                     if fields.is_empty() {
                         return Ty::Choice(choice_name.clone());
                     }
+                    let needed = fields.len();
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0305",
+                        format!("Variant '{name}' requires arguments"),
+                        &self.file,
+                        expr.span,
+                        format!("Variant '{name}' expects {needed} argument(s)."),
+                        format!("Construct it with `{name}(...)`."),
+                    ));
+                    return Ty::Choice(choice_name.clone());
                 }
                 // Known module namespaces
                 if matches!(
@@ -944,7 +1527,26 @@ impl Checker {
                 ) {
                     return Ty::Unknown;
                 }
-                if self.functions.contains_key(name) || self.records.contains_key(name) {
+                if self.functions.contains_key(name) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0301",
+                        format!("Function '{name}' cannot be used as a value"),
+                        &self.file,
+                        expr.span,
+                        "First-class function values are not supported.",
+                        format!("Call '{name}' directly with `{name}(...)`."),
+                    ));
+                    return Ty::Unknown;
+                }
+                if self.records.contains_key(name) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0301",
+                        format!("Record type '{name}' cannot be used as a value"),
+                        &self.file,
+                        expr.span,
+                        "Record constructors must be invoked with arguments.",
+                        format!("Construct it with `{name}(...)`."),
+                    ));
                     return Ty::Unknown;
                 }
                 self.diagnostics.push(Diagnostic::error(
@@ -958,29 +1560,35 @@ impl Checker {
                 Ty::Unknown
             }
             ExprKind::List(items) => {
-                let mut elem_ty = Ty::Unknown;
+                let mut elem_ty: Option<Ty> = None;
                 for item in items {
                     let t = self.check_expr(item);
-                    if elem_ty == Ty::Unknown {
-                        elem_ty = t;
-                    }
+                    elem_ty = Some(match elem_ty {
+                        None => t,
+                        Some(prev) => self.unify_types(&prev, &t).unwrap_or(Ty::Unknown),
+                    });
                 }
-                Ty::List(Box::new(elem_ty))
+                Ty::List(Box::new(elem_ty.unwrap_or(Ty::Unknown)))
             }
             ExprKind::Map(entries) => {
-                let mut kty = Ty::Unknown;
-                let mut vty = Ty::Unknown;
+                let mut kty: Option<Ty> = None;
+                let mut vty: Option<Ty> = None;
                 for (k, v) in entries {
                     let kt = self.check_expr(k);
                     let vt = self.check_expr(v);
-                    if kty == Ty::Unknown {
-                        kty = kt;
-                    }
-                    if vty == Ty::Unknown {
-                        vty = vt;
-                    }
+                    kty = Some(match kty {
+                        None => kt,
+                        Some(prev) => self.unify_types(&prev, &kt).unwrap_or(Ty::Unknown),
+                    });
+                    vty = Some(match vty {
+                        None => vt,
+                        Some(prev) => self.unify_types(&prev, &vt).unwrap_or(Ty::Unknown),
+                    });
                 }
-                Ty::Map(Box::new(kty), Box::new(vty))
+                Ty::Map(
+                    Box::new(kty.unwrap_or(Ty::Unknown)),
+                    Box::new(vty.unwrap_or(Ty::Unknown)),
+                )
             }
             ExprKind::Unary { op, expr: inner } => {
                 let t = self.check_expr(inner);
@@ -1014,7 +1622,25 @@ impl Checker {
                             Ty::Float
                         }
                         (Ty::Text, Ty::Text) => Ty::Text,
-                        (Ty::List(a), Ty::List(_)) => Ty::List(a),
+                        (Ty::List(a), Ty::List(b)) => {
+                            if let Some(u) = self.unify_types(&a, &b) {
+                                Ty::List(Box::new(u))
+                            } else {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0301",
+                                    format!(
+                                        "Cannot concatenate List[{}] and List[{}]",
+                                        a.display(),
+                                        b.display()
+                                    ),
+                                    &self.file,
+                                    expr.span,
+                                    "Both lists must have compatible element types.",
+                                    "Convert elements to a common type before concatenating.",
+                                ));
+                                Ty::Unknown
+                            }
+                        }
                         (Ty::Unknown, t) | (t, Ty::Unknown) => t,
                         (a, b) => {
                             self.diagnostics.push(Diagnostic::error(
@@ -1052,14 +1678,51 @@ impl Checker {
                             }
                         }
                     }
-                    BinaryOp::Eq
-                    | BinaryOp::Neq
-                    | BinaryOp::Lt
-                    | BinaryOp::Le
-                    | BinaryOp::Gt
-                    | BinaryOp::Ge
-                    | BinaryOp::In
-                    | BinaryOp::Is => Ty::Bool,
+                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                        let ok = matches!(
+                            (&lt, &rt),
+                            (Ty::Int, Ty::Int)
+                                | (Ty::Float, Ty::Float)
+                                | (Ty::Int, Ty::Float)
+                                | (Ty::Float, Ty::Int)
+                                | (Ty::Text, Ty::Text)
+                                | (Ty::Unknown, _)
+                                | (_, Ty::Unknown)
+                        );
+                        if !ok {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0301",
+                                format!(
+                                    "Cannot compare {} and {} with ordering operator",
+                                    lt.display(),
+                                    rt.display()
+                                ),
+                                &self.file,
+                                expr.span,
+                                "Ordering operators (<, <=, >, >=) require matching numeric or Text operands.",
+                                "Convert operands to comparable types before ordering.",
+                            ));
+                        }
+                        Ty::Bool
+                    }
+                    BinaryOp::In => {
+                        let ok = matches!(rt, Ty::List(_) | Ty::Map(_, _) | Ty::Text | Ty::Unknown);
+                        if !ok {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0301",
+                                format!(
+                                    "Right-hand side of `in` must be List, Map, or Text, found {}",
+                                    rt.display()
+                                ),
+                                &self.file,
+                                right.span,
+                                "Membership checks only work on List, Map, or Text values.",
+                                "Pass a List, Map, or Text on the right-hand side of `in`.",
+                            ));
+                        }
+                        Ty::Bool
+                    }
+                    BinaryOp::Eq | BinaryOp::Neq | BinaryOp::Is => Ty::Bool,
                     BinaryOp::And => Ty::Bool,
                     BinaryOp::Or => match lt {
                         // Optional fallback: `email or "default"` unwraps `T?` to `T`!
@@ -1128,12 +1791,63 @@ impl Checker {
             }
             ExprKind::Index { object, index } => {
                 let obj_ty = self.check_expr(object);
-                let _ = self.check_expr(index);
+                let idx_ty = self.check_expr(index);
                 match obj_ty {
-                    Ty::List(inner) => *inner,
-                    Ty::Map(_, val) => Ty::Optional(val),
-                    Ty::Text => Ty::Text,
-                    _ => Ty::Unknown,
+                    Ty::List(inner) => {
+                        if idx_ty != Ty::Unknown && idx_ty != Ty::Int {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0301",
+                                "List index must be Int",
+                                &self.file,
+                                index.span,
+                                format!("Expected Int index, found {}.", idx_ty.display()),
+                                "Use an integer index.",
+                            ));
+                        }
+                        *inner
+                    }
+                    Ty::Map(k, val) => {
+                        if idx_ty != Ty::Unknown && *k != Ty::Unknown && !idx_ty.is_compatible(&k) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0301",
+                                "Map key type mismatch",
+                                &self.file,
+                                index.span,
+                                format!(
+                                    "Expected {} key, found {}.",
+                                    k.display(),
+                                    idx_ty.display()
+                                ),
+                                format!("Use a key of type {}.", k.display()),
+                            ));
+                        }
+                        Ty::Optional(val)
+                    }
+                    Ty::Text => {
+                        if idx_ty != Ty::Unknown && idx_ty != Ty::Int {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0301",
+                                "Text index must be Int",
+                                &self.file,
+                                index.span,
+                                format!("Expected Int index, found {}.", idx_ty.display()),
+                                "Use an integer index.",
+                            ));
+                        }
+                        Ty::Text
+                    }
+                    Ty::Unknown | Ty::Json => Ty::Unknown,
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0301",
+                            format!("Type {} is not indexable", other.display()),
+                            &self.file,
+                            expr.span,
+                            "Only List, Map, Text, and Json values can be indexed.",
+                            "Remove the indexing operator or index a collection.",
+                        ));
+                        Ty::Unknown
+                    }
                 }
             }
             ExprKind::Call { callee, args } => self.check_call(callee, args, expr.span),
@@ -1141,13 +1855,13 @@ impl Checker {
                 let subj_ty = self.check_expr(subject);
                 self.check_when(&subj_ty, arms, expr.span)
             }
-            ExprKind::Cell {
-                allow,
-                body,
-                ..
-            } => {
+            ExprKind::Cell { allow, body, .. } => {
                 let enclosing_cell_caps = self.cap_stack.iter().rev().find_map(|ctx| match ctx {
-                    CapContext::Cell { caps } => Some(caps),
+                    CapContext::Cell { caps } => Some(caps.clone()),
+                    _ => None,
+                });
+                let enclosing_fn = self.cap_stack.iter().rev().find_map(|ctx| match ctx {
+                    CapContext::Function { name, caps, .. } => Some((name.clone(), caps.clone())),
                     _ => None,
                 });
                 for c in allow {
@@ -1166,19 +1880,39 @@ impl Checker {
                                 c.cap.as_str()
                             ),
                         ));
-                    } else if let Some(parent_caps) = enclosing_cell_caps {
-                        if !parent_caps.contains(&c.cap) {
+                    } else if enclosing_cell_caps
+                        .as_ref()
+                        .is_some_and(|parent_caps| !parent_caps.contains(&c.cap))
+                    {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0405",
+                            "Nested cell exceeds enclosing cell capabilities",
+                            &self.file,
+                            c.span,
+                            format!(
+                                "Nested cell requests '{}', which is not allowed by the enclosing cell.",
+                                c.cap.as_str()
+                            ),
+                            format!(
+                                "Remove '{}' from the inner cell or add it to the enclosing `cell allow [...]`.",
+                                c.cap.as_str()
+                            ),
+                        ));
+                    } else if let Some((fn_name, fn_caps)) = &enclosing_fn {
+                        if !fn_caps.contains(&c.cap) {
                             self.diagnostics.push(Diagnostic::error(
-                                "E0405",
-                                "Nested cell exceeds enclosing cell capabilities",
+                                "E0403",
+                                "Cell exceeds enclosing function capabilities",
                                 &self.file,
                                 c.span,
                                 format!(
-                                    "Nested cell requests '{}', which is not allowed by the enclosing cell.",
-                                    c.cap.as_str()
+                                    "Cell requests '{}', which is not declared in function '{}' `needs`.",
+                                    c.cap.as_str(),
+                                    fn_name
                                 ),
                                 format!(
-                                    "Remove '{}' from the inner cell or add it to the enclosing `cell allow [...]`.",
+                                    "A cell cannot escalate beyond its enclosing function's `needs`; add 'needs {}' to function '{fn_name}' or remove '{}' from `cell allow [...]`.",
+                                    c.cap.as_str(),
                                     c.cap.as_str()
                                 ),
                             ));
@@ -1192,6 +1926,136 @@ impl Checker {
                 self.cap_stack.pop();
                 self.pop_scope();
                 Ty::Result(Box::new(body_ty), Box::new(Ty::CellError))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    fn check_constructor_or_fn_args(
+        &mut self,
+        kind_label: &str,
+        callee_name: &str,
+        fields: &[(String, Ty, bool)], // (name, ty, optional_or_has_default)
+        args: &[CallArg],
+        arg_tys: &[Ty],
+        span: Span,
+        forbid_mixed: bool,
+        unknown_code: &str,
+        unknown_label: &str,
+    ) {
+        let has_positional = args.iter().any(|a| a.name.is_none());
+        let has_named = args.iter().any(|a| a.name.is_some());
+        if forbid_mixed && has_positional && has_named {
+            self.diagnostics.push(Diagnostic::error(
+                "E0201",
+                format!("Cannot mix positional and named arguments in {kind_label} '{callee_name}'"),
+                &self.file,
+                span,
+                "Use either all positional arguments or all named arguments.",
+                format!("Pass all fields by name or all fields positionally to '{callee_name}'."),
+            ));
+        }
+
+        let mut bound_indices: BTreeSet<usize> = BTreeSet::new();
+        let mut seen_names: BTreeSet<String> = BTreeSet::new();
+        let mut extra_positional = false;
+
+        for (idx, arg) in args.iter().enumerate() {
+            let aty = &arg_tys[idx];
+            if let Some(aname) = &arg.name {
+                if !seen_names.insert(aname.clone()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0305",
+                        format!("Duplicate {unknown_label} '{aname}' in {kind_label} '{callee_name}'"),
+                        &self.file,
+                        arg.span,
+                        format!("'{aname}' was provided more than once."),
+                        format!("Remove the duplicate '{aname}' argument."),
+                    ));
+                    continue;
+                }
+                if let Some((fidx, (fname, fty, _))) = fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (n, _, _))| n == aname)
+                {
+                    if !bound_indices.insert(fidx) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0305",
+                            format!(
+                                "{unknown_label} '{aname}' provided both positionally and by name in {kind_label} '{callee_name}'"
+                            ),
+                            &self.file,
+                            arg.span,
+                            format!("'{aname}' was already bound by a positional argument."),
+                            format!("Remove either the positional argument or `{aname}: ...`."),
+                        ));
+                    } else if *fty != Ty::Unknown && *aty != Ty::Unknown && !aty.is_compatible(fty) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0301",
+                            format!("Argument type mismatch for {unknown_label} '{fname}' in '{callee_name}'"),
+                            &self.file,
+                            arg.value.span,
+                            format!("Expected {}, found {}.", fty.display(), aty.display()),
+                            format!("Pass a value of type {} for '{fname}'.", fty.display()),
+                        ));
+                    }
+                } else {
+                    self.diagnostics.push(Diagnostic::error(
+                        unknown_code,
+                        format!("Unknown {unknown_label} '{aname}' in {kind_label} '{callee_name}'"),
+                        &self.file,
+                        arg.span,
+                        format!("{kind_label} '{callee_name}' does not have a {unknown_label} named '{aname}'."),
+                        format!("Check the declaration of '{callee_name}' for valid names."),
+                    ));
+                }
+            } else if let Some((fname, fty, _)) = fields.get(idx) {
+                bound_indices.insert(idx);
+                if *fty != Ty::Unknown && *aty != Ty::Unknown && !aty.is_compatible(fty) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0301",
+                        format!("Argument type mismatch for {unknown_label} '{fname}' in '{callee_name}'"),
+                        &self.file,
+                        arg.value.span,
+                        format!("Expected {}, found {}.", fty.display(), aty.display()),
+                        format!("Pass a value of type {} for '{fname}'.", fty.display()),
+                    ));
+                }
+            } else {
+                extra_positional = true;
+            }
+        }
+
+        if extra_positional {
+            self.diagnostics.push(Diagnostic::error(
+                "E0305",
+                format!("Too many arguments for {kind_label} '{callee_name}'"),
+                &self.file,
+                span,
+                format!(
+                    "Expected at most {} argument(s), got {}.",
+                    fields.len(),
+                    args.len()
+                ),
+                "Remove extra arguments.",
+            ));
+        }
+
+        for (idx, (fname, fty, is_optional)) in fields.iter().enumerate() {
+            if !*is_optional && !bound_indices.contains(&idx) {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0305",
+                    format!("Missing {unknown_label} '{fname}' in {kind_label} '{callee_name}'"),
+                    &self.file,
+                    span,
+                    format!(
+                        "Required {unknown_label} '{fname}: {}' was not provided.",
+                        fty.display()
+                    ),
+                    format!("Provide '{fname}' when calling '{callee_name}'."),
+                ));
             }
         }
     }
@@ -1225,7 +2089,8 @@ impl Checker {
                                 span,
                                 &format!("Call to 'net.{field}'"),
                             );
-                            self.check_url_policy(args, span);
+                            let url_index = if field == "request" { 1 } else { 0 };
+                            self.check_url_policy(args, url_index, span);
                             return Ty::Response;
                         }
                         ("files", "read") => {
@@ -1270,27 +2135,15 @@ impl Checker {
                             return Ty::Unit;
                         }
                         ("env", "get") => {
-                            self.require_capability(
-                                Capability::Env,
-                                span,
-                                "Call to 'env.get'",
-                            );
+                            self.require_capability(Capability::Env, span, "Call to 'env.get'");
                             return Ty::Optional(Box::new(Ty::Text));
                         }
                         ("env", "has") => {
-                            self.require_capability(
-                                Capability::Env,
-                                span,
-                                "Call to 'env.has'",
-                            );
+                            self.require_capability(Capability::Env, span, "Call to 'env.has'");
                             return Ty::Bool;
                         }
                         ("env", "keys") => {
-                            self.require_capability(
-                                Capability::Env,
-                                span,
-                                "Call to 'env.keys'",
-                            );
+                            self.require_capability(Capability::Env, span, "Call to 'env.keys'");
                             return Ty::List(Box::new(Ty::Text));
                         }
                         ("json", "parse") => return Ty::Json,
@@ -1359,115 +2212,77 @@ impl Checker {
 
             // Record constructor
             if let Some(fields) = self.records.get(name).cloned() {
-                let has_named = args.iter().any(|a| a.name.is_some());
-                if has_named {
-                    for a in args {
-                        if let Some(aname) = &a.name {
-                            if !fields.iter().any(|(fn_, _)| fn_ == aname) {
-                                self.diagnostics.push(Diagnostic::error(
-                                    "E0306",
-                                    format!("Unknown field '{aname}' in record '{name}'"),
-                                    &self.file,
-                                    a.span,
-                                    format!("Record '{name}' does not have a field named '{aname}'."),
-                                    "Use only declared field names when constructing this record.",
-                                ));
-                            }
-                        }
-                    }
-                    for (fname, fty) in &fields {
-                        let supplied = args.iter().any(|a| a.name.as_deref() == Some(fname));
-                        if !supplied && !matches!(fty, Ty::Optional(_)) {
-                            self.diagnostics.push(Diagnostic::error(
-                                "E0305",
-                                format!("Missing field '{fname}' in record '{name}'"),
-                                &self.file,
-                                span,
-                                format!("Required field '{fname}: {}' was not provided.", fty.display()),
-                                format!("Add `{fname}: <value>` to the constructor call."),
-                            ));
-                        }
-                    }
-                } else if args.len() > fields.len() {
-                    self.diagnostics.push(Diagnostic::error(
-                        "E0305",
-                        format!("Too many arguments for record '{name}'"),
-                        &self.file,
-                        span,
-                        format!("Expected at most {} fields, got {}.", fields.len(), args.len()),
-                        "Remove extra constructor arguments.",
-                    ));
-                }
+                let spec: Vec<(String, Ty, bool)> = fields
+                    .into_iter()
+                    .map(|(n, ty)| {
+                        let opt = matches!(ty, Ty::Optional(_));
+                        (n, ty, opt)
+                    })
+                    .collect();
+                self.check_constructor_or_fn_args(
+                    "record",
+                    name,
+                    &spec,
+                    args,
+                    &call_arg_tys,
+                    span,
+                    true,
+                    "E0306",
+                    "field",
+                );
                 return Ty::Record(name.clone());
             }
 
             // Choice variant constructor
             if let Some((choice_name, fields)) = self.variants.get(name).cloned() {
-                if args.len() != fields.len() {
-                    self.diagnostics.push(Diagnostic::error(
-                        "E0305",
-                        format!("Wrong number of arguments for variant '{name}'"),
-                        &self.file,
-                        span,
-                        format!("Variant '{name}' expects {} argument(s), got {}.", fields.len(), args.len()),
-                        "Match the variant payload definition.",
-                    ));
-                }
+                let spec: Vec<(String, Ty, bool)> = fields
+                    .into_iter()
+                    .map(|(n, ty)| (n, ty, false))
+                    .collect();
+                self.check_constructor_or_fn_args(
+                    "variant",
+                    name,
+                    &spec,
+                    args,
+                    &call_arg_tys,
+                    span,
+                    false,
+                    "E0306",
+                    "field",
+                );
                 return Ty::Choice(choice_name);
             }
 
             // User-defined function
             if let Some(sig) = self.functions.get(name).cloned() {
-                let required = sig.params.iter().filter(|(_, _, d)| !*d).count();
-                if args.len() < required || args.len() > sig.params.len() {
-                    self.diagnostics.push(Diagnostic::error(
-                        "E0305",
-                        format!("Wrong number of arguments calling '{name}'"),
-                        &self.file,
-                        span,
-                        format!(
-                            "Function '{name}' expects {}..={} argument(s), got {}.",
-                            required,
-                            sig.params.len(),
-                            args.len()
-                        ),
-                        "Check the function parameter list.",
-                    ));
-                }
-                // Check argument types against declared parameter types
-                for (idx, arg) in args.iter().enumerate() {
-                    let aty = &call_arg_tys[idx];
-                    let param = if let Some(aname) = &arg.name {
-                        sig.params.iter().find(|(pn, _, _)| pn == aname)
-                    } else {
-                        sig.params.get(idx)
-                    };
-                    if let Some((pname, pty, _)) = param {
-                        if *pty != Ty::Unknown && *aty != Ty::Unknown && !aty.is_compatible(pty) {
-                            self.diagnostics.push(Diagnostic::error(
-                                "E0301",
-                                format!("Argument type mismatch for parameter '{pname}' in '{name}'"),
-                                &self.file,
-                                arg.value.span,
-                                format!(
-                                    "Expected {}, found {}.",
-                                    pty.display(),
-                                    aty.display()
-                                ),
-                                format!("Pass a value of type {} for '{pname}'.", pty.display()),
-                            ));
-                        }
-                    }
-                }
+                self.check_constructor_or_fn_args(
+                    "function",
+                    name,
+                    &sig.params,
+                    args,
+                    &call_arg_tys,
+                    span,
+                    false,
+                    "E0306",
+                    "parameter",
+                );
                 // Check capability requirements!
                 for cap in sig.needs {
-                    self.require_capability(
-                        cap,
-                        span,
-                        &format!("Function '{name}'"),
-                    );
+                    self.require_capability(cap, span, &format!("Function '{name}'"));
                 }
                 return sig.return_type;
+            }
+
+            if let Some(existing) = self.lookup(name) {
+                self.diagnostics.push(Diagnostic::error(
+                    "E0301",
+                    format!("'{name}' of type {} is not callable", existing.ty.display()),
+                    &self.file,
+                    callee.span,
+                    "Only functions, methods, record constructors, and choice variants can be called.",
+                    "Remove the call parentheses or call a function name.",
+                ));
+                return Ty::Unknown;
             }
 
             self.diagnostics.push(Diagnostic::error(
@@ -1478,8 +2293,19 @@ impl Checker {
                 format!("No function, record, or variant named '{name}' is defined."),
                 "Check the name or define the function before calling it.",
             ));
+            return Ty::Unknown;
         }
 
+        // Non-identifier, non-member callee (e.g., `arr[0]()`, `(1 + 2)()`)
+        let _ = self.check_expr(callee);
+        self.diagnostics.push(Diagnostic::error(
+            "E0301",
+            "Expression is not callable",
+            &self.file,
+            callee.span,
+            "Only functions, methods, record constructors, and choice variants can be called.",
+            "Call a named function, method, record, or variant directly.",
+        ));
         Ty::Unknown
     }
 
@@ -1489,6 +2315,11 @@ impl Checker {
         let mut covered_bools: BTreeSet<bool> = BTreeSet::new();
         let mut covered_none = false;
         let mut result_ty = Ty::Unknown;
+
+        let match_ty = match subj_ty {
+            Ty::Optional(inner) => inner.as_ref(),
+            other => other,
+        };
 
         for arm in arms {
             self.push_scope();
@@ -1504,23 +2335,101 @@ impl Checker {
                     covered_none = true;
                 }
                 PatternKind::Bool(b) => {
-                    covered_bools.insert(*b);
+                    if matches!(match_ty, Ty::Bool | Ty::Unknown) {
+                        covered_bools.insert(*b);
+                    }
                 }
                 PatternKind::Variant { name, bindings } => {
-                    covered_variants.insert(name.clone());
-                    if name == "Ok" {
+                    if name == "Ok" || name == "Broken" {
+                        if !matches!(match_ty, Ty::Result(_, _) | Ty::Unknown) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0301",
+                                format!(
+                                    "Pattern '{name}' can only match Result values, found {}",
+                                    subj_ty.display()
+                                ),
+                                &self.file,
+                                arm.pattern.span,
+                                "The `Ok` and `Broken` patterns match cell Result values.",
+                                "Use a pattern matching the subject's type or a wildcard `_:` arm.",
+                            ));
+                        } else {
+                            covered_variants.insert(name.clone());
+                        }
+                        if bindings.len() != 1 {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0305",
+                                format!(
+                                    "Pattern '{name}' expects 1 binding, got {}",
+                                    bindings.len()
+                                ),
+                                &self.file,
+                                arm.pattern.span,
+                                format!("Use `{name}(value):` to bind the payload."),
+                                format!("Provide exactly 1 binding in `{name}(...)`."),
+                            ));
+                        }
                         if let Some(b) = bindings.first() {
-                            let ok_ty = match subj_ty {
-                                Ty::Result(ok, _) => *ok.clone(),
-                                _ => Ty::Unknown,
+                            let bty = if name == "Ok" {
+                                match match_ty {
+                                    Ty::Result(ok, _) => *ok.clone(),
+                                    _ => Ty::Unknown,
+                                }
+                            } else {
+                                Ty::CellError
                             };
-                            self.define(b.clone(), ok_ty, false);
+                            self.define(b.clone(), bty, false);
                         }
-                    } else if name == "Broken" {
-                        if let Some(b) = bindings.first() {
-                            self.define(b.clone(), Ty::CellError, false);
+                    } else if let Some((choice_name, fields)) = self.variants.get(name).cloned() {
+                        match match_ty {
+                            Ty::Choice(expected_choice) if expected_choice != &choice_name => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0301",
+                                    format!(
+                                        "Variant '{name}' belongs to choice '{choice_name}', not '{expected_choice}'"
+                                    ),
+                                    &self.file,
+                                    arm.pattern.span,
+                                    format!(
+                                        "Subject has choice type '{expected_choice}', which does not contain '{name}'."
+                                    ),
+                                    format!("Use a variant of '{expected_choice}'."),
+                                ));
+                            }
+                            Ty::Choice(_) | Ty::Unknown => {
+                                covered_variants.insert(name.clone());
+                            }
+                            other => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0301",
+                                    format!(
+                                        "Variant pattern '{name}' cannot match type {}",
+                                        other.display()
+                                    ),
+                                    &self.file,
+                                    arm.pattern.span,
+                                    format!("Variant '{name}' belongs to choice '{choice_name}'."),
+                                    "Use a pattern compatible with the subject type.",
+                                ));
+                            }
                         }
-                    } else if let Some((_, fields)) = self.variants.get(name).cloned() {
+                        if bindings.len() != fields.len() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0305",
+                                format!(
+                                    "Variant pattern '{name}' expects {} binding(s), got {}",
+                                    fields.len(),
+                                    bindings.len()
+                                ),
+                                &self.file,
+                                arm.pattern.span,
+                                "The number of bindings must match the variant's field count.",
+                                format!(
+                                    "Bind all {} field(s) of variant '{name}'.",
+                                    fields.len()
+                                ),
+                            ));
+                        }
                         for (idx, b) in bindings.iter().enumerate() {
                             let bty = fields
                                 .get(idx)
@@ -1529,6 +2438,14 @@ impl Checker {
                             self.define(b.clone(), bty, false);
                         }
                     } else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0306",
+                            format!("Unknown variant '{name}' in 'when' pattern"),
+                            &self.file,
+                            arm.pattern.span,
+                            format!("No variant named '{name}' is declared."),
+                            "Check the variant name or use a lowercase binding / `_:` wildcard.",
+                        ));
                         for b in bindings {
                             self.define(b.clone(), Ty::Unknown, false);
                         }
@@ -1539,24 +2456,23 @@ impl Checker {
             let arm_ty = self.check_block(&arm.body);
             if result_ty == Ty::Unknown {
                 result_ty = arm_ty;
-            } else if arm_ty != Ty::Unknown
-                && result_ty != Ty::Unit
-                && arm_ty != Ty::Unit
-                && !arm_ty.is_compatible(&result_ty)
-                && !result_ty.is_compatible(&arm_ty)
-            {
-                self.diagnostics.push(Diagnostic::error(
-                    "E0301",
-                    "Incompatible 'when' arm types",
-                    &self.file,
-                    arm.pattern.span,
-                    format!(
-                        "This arm evaluates to {}, expected {}.",
-                        arm_ty.display(),
-                        result_ty.display()
-                    ),
-                    "Return compatible types from all arms of a `when` expression.",
-                ));
+            } else if arm_ty != Ty::Unknown && result_ty != Ty::Unit && arm_ty != Ty::Unit {
+                if let Some(unified) = self.unify_types(&result_ty, &arm_ty) {
+                    result_ty = unified;
+                } else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0301",
+                        "Incompatible 'when' arm types",
+                        &self.file,
+                        arm.pattern.span,
+                        format!(
+                            "This arm evaluates to {}, expected {}.",
+                            arm_ty.display(),
+                            result_ty.display()
+                        ),
+                        "Return compatible types from all arms of a `when` expression.",
+                    ));
+                }
             }
             self.pop_scope();
         }
@@ -1614,11 +2530,58 @@ impl Checker {
                         ));
                     }
                 }
-                Ty::Optional(_) => {
+                Ty::Optional(inner) => {
+                    let mut missing: Vec<String> = Vec::new();
                     if !covered_none {
+                        missing.push("none".to_string());
+                    }
+                    match inner.as_ref() {
+                        Ty::Bool => {
+                            if !covered_bools.contains(&true) {
+                                missing.push("true".to_string());
+                            }
+                            if !covered_bools.contains(&false) {
+                                missing.push("false".to_string());
+                            }
+                        }
+                        Ty::Choice(cname) => {
+                            if let Some(vars) = self.choices.get(cname) {
+                                for (vn, _) in vars {
+                                    if !covered_variants.contains(vn) {
+                                        missing.push(vn.clone());
+                                    }
+                                }
+                            }
+                        }
+                        Ty::Result(_, _) => {
+                            if !covered_variants.contains("Ok") {
+                                missing.push("Ok".to_string());
+                            }
+                            if !covered_variants.contains("Broken") {
+                                missing.push("Broken".to_string());
+                            }
+                        }
+                        Ty::None | Ty::Unit => {}
+                        _ => {
+                            missing.push("non-none values".to_string());
+                        }
+                    }
+                    if !missing.is_empty() {
                         self.diagnostics.push(Diagnostic::error(
                             "E0304",
                             "Non-exhaustive 'when' match on optional value",
+                            &self.file,
+                            span,
+                            format!("Missing case(s): {}.", missing.join(", ")),
+                            "Handle both `none:` and all non-`none` cases (or add a wildcard `_:` arm).",
+                        ));
+                    }
+                }
+                Ty::None => {
+                    if !covered_none {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0304",
+                            "Non-exhaustive 'when' match on none",
                             &self.file,
                             span,
                             "The `none` case is not covered.",
@@ -1626,17 +2589,29 @@ impl Checker {
                         ));
                     }
                 }
-                Ty::Int | Ty::Float | Ty::Text => {
+                Ty::Int
+                | Ty::Float
+                | Ty::Text
+                | Ty::Record(_)
+                | Ty::Json
+                | Ty::List(_)
+                | Ty::Map(_, _)
+                | Ty::Unit
+                | Ty::Response
+                | Ty::CellError
+                | Ty::Unknown => {
                     self.diagnostics.push(Diagnostic::error(
                         "E0304",
                         format!("Non-exhaustive 'when' match on {}", subj_ty.display()),
                         &self.file,
                         span,
-                        format!("Matching open type {} requires a catch-all arm.", subj_ty.display()),
+                        format!(
+                            "Matching type {} requires a catch-all arm.",
+                            subj_ty.display()
+                        ),
                         "Add a wildcard `_:` arm to handle all remaining values.",
                     ));
                 }
-                _ => {}
             }
         }
 

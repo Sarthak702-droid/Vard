@@ -108,7 +108,7 @@
       "patterns": [
         {
           "name": "support.type.vard",
-          "match": "\\b(Text|Int|Float|Bool|List|Map|Result|Unit|Json|Secret|Response|CellError|Ok|Broken)\\b"
+          "match": "\\b(Text|Int|Float|Bool|List|Map|Result|Unit|Json|Response|CellError|Ok|Broken)\\b"
         }
       ]
     },
@@ -116,7 +116,7 @@
       "patterns": [
         {
           "name": "support.module.stdlib.vard",
-          "match": "\\b(std|secret|crypto|base64|regex|csv|json|toml|url|path|text|collections|time|math|rand|uuid|log|assert|http|files|fs|env|terminal|sys)\\b(?=\\s*\\.)"
+          "match": "\\b(net|files|env|json|math|terminal|sys)\\b(?=\\s*\\.)"
         }
       ]
     },
@@ -140,7 +140,11 @@
       "patterns": [
         {
           "name": "keyword.operator.arrow.vard",
-          "match": "->|=>"
+          "match": "->"
+        },
+        {
+          "name": "keyword.operator.assignment.compound.vard",
+          "match": "\\+=|-=|\\*=|/="
         },
         {
           "name": "keyword.operator.comparison.vard",

@@ -3,14 +3,15 @@
 # verifies its SHA-256 checksum, and adds the install directory to User PATH.
 #
 # Usage:
-#   irm https://raw.githubusercontent.com/Sarthak702-droid/Vard/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/Sarthak702-droid/Vard/v0.1.0/install.ps1 | iex
 #
 # Environment variables:
-#   $env:VARD_HOME            Base Vard directory (default: $env:USERPROFILE\.vard)
-#   $env:VARD_VERSION         Release tag to install (default: latest)
-#   $env:VARD_REPO            GitHub repo slug (default: Sarthak702-droid/Vard)
-#   $env:VARD_NO_MODIFY_PATH  Set to "1" to skip updating User PATH
-#   $env:VARD_UNINSTALL       Set to "1" to remove vard.exe
+#   $env:VARD_HOME             Base Vard directory (default: $env:USERPROFILE\.vard)
+#   $env:VARD_VERSION          Release tag to install (default: latest)
+#   $env:VARD_REPO             GitHub repo slug (default: Sarthak702-droid/Vard)
+#   $env:VARD_NO_MODIFY_PATH   Set to "1" to skip updating User PATH
+#   $env:VARD_BUILD_FROM_SOURCE Set to "1" to allow building from local source
+#   $env:VARD_UNINSTALL        Set to "1" to remove vard.exe
 
 [CmdletBinding()]
 param(
@@ -22,14 +23,30 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+} catch {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
+
+$MaxArchiveBytes = 104857600 # 100 MiB
+$MaxSumsBytes = 1048576      # 1 MiB
 
 $VardHome = if ($env:VARD_HOME) { $env:VARD_HOME } else { Join-Path $env:USERPROFILE ".vard" }
 $BinDir = if ($InstallDir) { $InstallDir } else { Join-Path $VardHome "bin" }
 $Repo = if ($env:VARD_REPO) { $env:VARD_REPO } else { "Sarthak702-droid/Vard" }
 $SkipPath = $NoModifyPath.IsPresent -or ($env:VARD_NO_MODIFY_PATH -eq "1")
+$BuildFromSource = $FromSource.IsPresent -or ($env:VARD_BUILD_FROM_SOURCE -eq "1")
 $DoUninstall = $Uninstall.IsPresent -or ($env:VARD_UNINSTALL -eq "1")
 $ExePath = Join-Path $BinDir "vard.exe"
+
+if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') {
+    throw "Invalid repository slug '$Repo' (expected owner/repo)."
+}
+
+if (($Version -ne "latest") -and ($Version -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$')) {
+    throw "Invalid version '$Version' (expected 'latest' or semver like v0.1.0)."
+}
 
 if ($DoUninstall) {
     if (Test-Path $ExePath) {
@@ -42,6 +59,36 @@ if ($DoUninstall) {
         Write-Host "Note: Vard home directory ($VardHome) was preserved. Remove it manually to delete caches."
     }
     exit 0
+}
+
+function Invoke-BoundedDownload {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $true)][string]$OutFile,
+        [Parameter(Mandatory = $true)][int64]$MaxBytes
+    )
+    try {
+        $Head = Invoke-WebRequest -Uri $Uri -Method Head -UseBasicParsing -MaximumRedirection 5
+        $ContentLength = $Head.Headers["Content-Length"]
+        if ($ContentLength) {
+            $LenVal = 0L
+            if ([int64]::TryParse([string]$ContentLength, [ref]$LenVal) -and ($LenVal -gt $MaxBytes)) {
+                throw "Remote file size ($LenVal bytes) exceeds maximum allowed size ($MaxBytes bytes): $Uri"
+            }
+        }
+    } catch {
+        # Some servers reject HEAD; enforce post-download size check below.
+        if ($_.Exception.Message -like "*exceeds maximum allowed size*") {
+            throw
+        }
+    }
+
+    Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -MaximumRedirection 5
+    $ActualBytes = (Get-Item -LiteralPath $OutFile).Length
+    if ($ActualBytes -gt $MaxBytes) {
+        Remove-Item -Force -LiteralPath $OutFile -ErrorAction SilentlyContinue
+        throw "Downloaded file size ($ActualBytes bytes) exceeds maximum allowed size ($MaxBytes bytes): $Uri"
+    }
 }
 
 function Test-LocalVardRepo {
@@ -85,7 +132,7 @@ New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $VardHome "cache\store\v1") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $VardHome "registries\index.vard.dev") | Out-Null
 
-if ($FromSource) {
+if ($BuildFromSource) {
     if (-not (Test-LocalVardRepo)) {
         throw "-FromSource must be run from the root of a Vard repository checkout."
     }
@@ -109,64 +156,55 @@ if ($FromSource) {
         $TmpSums = Join-Path $TmpDir "SHA256SUMS"
         Write-Host "Installing Vard ($Version, $Target) to $ExePath..."
 
-        $Downloaded = $false
         try {
-            Invoke-WebRequest -Uri $ArchiveUrl -OutFile $TmpZip -UseBasicParsing
-            $Downloaded = $true
+            Invoke-BoundedDownload -Uri $ArchiveUrl -OutFile $TmpZip -MaxBytes $MaxArchiveBytes
         } catch {
-            $Downloaded = $false
-        }
-
-        if ($Downloaded) {
-            try {
-                Invoke-WebRequest -Uri $SumsUrl -OutFile $TmpSums -UseBasicParsing
-            } catch {
-                throw "Downloaded archive but could not fetch SHA256SUMS from $SumsUrl (refusing unverified install)."
-            }
-
-            $ExpectedHash = $null
-            foreach ($Line in (Get-Content $TmpSums)) {
-                $Trimmed = $Line.Trim()
-                if (-not $Trimmed) { continue }
-                $Parts = $Trimmed -split '\s+', 2
-                if ($Parts.Count -eq 2) {
-                    $FileName = $Parts[1].TrimStart('*')
-                    if ($FileName -eq $ArchiveName) {
-                        $ExpectedHash = $Parts[0].ToLowerInvariant()
-                        break
-                    }
-                }
-            }
-
-            if (-not $ExpectedHash -or ($ExpectedHash -notmatch '^[0-9a-f]{64}$')) {
-                throw "Missing or invalid SHA-256 entry for $ArchiveName in SHA256SUMS."
-            }
-
-            $ActualHash = (Get-FileHash -Path $TmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($ActualHash -ne $ExpectedHash) {
-                throw "SHA-256 checksum mismatch for $ArchiveName! Expected $ExpectedHash, got $ActualHash."
-            }
-            Write-Host "Verified SHA-256 checksum."
-
-            $ExtractDir = Join-Path $TmpDir "extract"
-            Expand-Archive -Path $TmpZip -DestinationPath $ExtractDir -Force
-
-            $FoundExe = Get-ChildItem -Path $ExtractDir -Filter "vard.exe" -Recurse -File | Select-Object -First 1
-            if (-not $FoundExe) {
-                throw "Archive $ArchiveName did not contain vard.exe."
-            }
-
-            Copy-Item -Force $FoundExe.FullName $ExePath
-        } elseif ((Test-LocalVardRepo) -and (Get-Command cargo -ErrorAction SilentlyContinue)) {
-            Write-Host "Prebuilt release not found at $ArchiveUrl; building from local source instead."
-            Install-FromSource
-        } else {
             throw @"
-Could not download prebuilt release from $ArchiveUrl.
-If no GitHub release has been published yet, install from source with Cargo:
+Could not download prebuilt release from $ArchiveUrl ($($_.Exception.Message)).
+Refusing to silently build from a local checkout; pass -FromSource or set `$env:VARD_BUILD_FROM_SOURCE = "1" in a trusted checkout, or install with Cargo:
   cargo install --git https://github.com/$Repo.git --locked
 "@
         }
+
+        try {
+            Invoke-BoundedDownload -Uri $SumsUrl -OutFile $TmpSums -MaxBytes $MaxSumsBytes
+        } catch {
+            throw "Downloaded archive but could not fetch SHA256SUMS from $SumsUrl (refusing unverified install)."
+        }
+
+        $ExpectedHash = $null
+        foreach ($Line in (Get-Content $TmpSums)) {
+            $Trimmed = $Line.Trim()
+            if (-not $Trimmed) { continue }
+            $Parts = $Trimmed -split '\s+', 2
+            if ($Parts.Count -eq 2) {
+                $FileName = $Parts[1].TrimStart('*')
+                if ($FileName -eq $ArchiveName) {
+                    $ExpectedHash = $Parts[0].ToLowerInvariant()
+                    break
+                }
+            }
+        }
+
+        if (-not $ExpectedHash -or ($ExpectedHash -notmatch '^[0-9a-f]{64}$')) {
+            throw "Missing or invalid SHA-256 entry for $ArchiveName in SHA256SUMS."
+        }
+
+        $ActualHash = (Get-FileHash -Path $TmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($ActualHash -ne $ExpectedHash) {
+            throw "SHA-256 checksum mismatch for $ArchiveName! Expected $ExpectedHash, got $ActualHash."
+        }
+        Write-Host "Verified SHA-256 checksum."
+
+        $ExtractDir = Join-Path $TmpDir "extract"
+        Expand-Archive -Path $TmpZip -DestinationPath $ExtractDir -Force
+
+        $FoundExe = Get-ChildItem -Path $ExtractDir -Filter "vard.exe" -Recurse -File -Attributes !ReparsePoint | Select-Object -First 1
+        if (-not $FoundExe) {
+            throw "Archive $ArchiveName did not contain a regular vard.exe binary."
+        }
+
+        Copy-Item -Force $FoundExe.FullName $ExePath
     } finally {
         if (Test-Path $TmpDir) {
             Remove-Item -Recurse -Force $TmpDir

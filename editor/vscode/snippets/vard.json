@@ -35,8 +35,8 @@
     "prefix": "whenr",
     "body": [
       "when ${1:result}:",
-      "    Ok(${2:val}) => ${3:val}",
-      "    Broken(${4:err}) => ${0:}"
+      "    Ok(${2:val}): ${3:val}",
+      "    Broken(${4:err}): ${0:}"
     ],
     "description": "Exhaustive pattern match over Ok/Broken Result"
   },
@@ -44,8 +44,8 @@
     "prefix": "when",
     "body": [
       "when ${1:value}:",
-      "    ${2:pattern} => ${3:expr}",
-      "    _ => ${0:}"
+      "    ${2:pattern}: ${3:expr}",
+      "    _: ${0:}"
     ],
     "description": "Exhaustive pattern match"
   },
@@ -66,28 +66,34 @@
     ],
     "description": "Define a tagged union choice type"
   },
-  "Import Stdlib": {
-    "prefix": "imp",
+  "Env Lookup with Fallback": {
+    "prefix": "envget",
     "body": [
-      "import std.${1|secret,crypto,base64,regex,csv,json,toml,url,path,text,collections,time,math,rand,uuid,log,assert,http,files,env|}"
+      "${1:api_key} = env.get(\"${2:API_KEY}\") or \"${3:dev-default}\""
     ],
-    "description": "Import a Vard standard library module"
+    "description": "Read an environment variable (requires `env` capability) with fallback"
   },
-  "Secret from Env": {
-    "prefix": "secenv",
+  "Network GET": {
+    "prefix": "netget",
     "body": [
-      "${1:api_key} = secret.from_env(\"${2:API_KEY}\") or secret.wrap(\"${3:dev-key}\")",
-      "${4:auth} = secret.bearer(${1:api_key})"
-    ],
-    "description": "Load a taint-tracked Secret from environment with fallback"
-  },
-  "HTTP GET with Secret": {
-    "prefix": "httpget",
-    "body": [
-      "res = http.get(\"${1:https://api.example.com/data}\", {\"Authorization\": ${2:auth}})",
+      "res = net.get(\"${1:https://api.example.com/data}\")",
       "${0:res.text}"
     ],
-    "description": "Make an SSRF-safe HTTP GET request"
+    "description": "Make an HTTP GET request (requires `net` capability)"
+  },
+  "File Read": {
+    "prefix": "filesread",
+    "body": [
+      "${1:content} = files.read(\"${2:./config.toml}\")"
+    ],
+    "description": "Read a file (requires `files.read` capability)"
+  },
+  "JSON Parse": {
+    "prefix": "jsonparse",
+    "body": [
+      "${1:parsed} = json.parse(${2:payload})"
+    ],
+    "description": "Parse a JSON string into a Json value"
   },
   "If / Else": {
     "prefix": "ife",

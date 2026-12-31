@@ -1,13 +1,23 @@
 {
   "name": "vard-lang",
   "displayName": "Vard Language",
-  "description": "Syntax highlighting, LSP diagnostics, hover, completions, quick fixes, formatting, snippets, and security audits for Vard (.vd).",
+  "description": "Syntax highlighting, LSP diagnostics, hover, completions, quick fixes, formatting, snippets, and security checks for Vard (.vd).",
   "version": "0.1.0",
   "publisher": "vard-lang",
   "license": "MIT OR Apache-2.0",
   "icon": "images/icon.png",
   "engines": {
     "vscode": "^1.85.0"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "restrictedConfigurations": [
+        "vard.serverPath",
+        "vard.allowAll",
+        "vard.auditLogPath"
+      ]
+    }
   },
   "repository": {
     "type": "git",
@@ -80,7 +90,7 @@
       },
       {
         "command": "vard.audit",
-        "title": "Audit Security Nutrition Label",
+        "title": "Security Check (JSON Diagnostics)",
         "category": "Vard",
         "icon": "$(shield)"
       },
@@ -129,7 +139,7 @@
           "group": "navigation@1"
         },
         {
-          "command": "vard.audit",
+          "command": "vard.check",
           "when": "editorLangId == vard",
           "group": "navigation@2"
         }
@@ -190,7 +200,8 @@
         "vard.serverPath": {
           "type": "string",
           "default": "vard",
-          "description": "Path to the Vard CLI binary used for LSP, formatting, checking, running, and auditing. Falls back to ~/.vard/bin/vard and ~/.cargo/bin/vard when left as 'vard'."
+          "scope": "machine",
+          "description": "Path to the Vard CLI binary used for LSP, formatting, checking, and running. Ignored in untrusted workspaces. Falls back to ~/.vard/bin/vard and ~/.cargo/bin/vard when left as 'vard'."
         },
         "vard.enableLsp": {
           "type": "boolean",
@@ -200,12 +211,14 @@
         "vard.allowAll": {
           "type": "boolean",
           "default": false,
-          "description": "Unsafe opt-in: pass --allow-all when running, checking, or fixing standalone .vd files without a vard.toml manifest."
+          "scope": "machine",
+          "description": "Unsafe opt-in: pass --allow-all when running, checking, or fixing standalone .vd files without a vard.toml manifest. Ignored in untrusted workspaces."
         },
         "vard.auditLogPath": {
           "type": "string",
           "default": "",
-          "description": "Optional path passed to `vard run --audit-log <path>` to record runtime capability decisions as JSONL."
+          "scope": "machine",
+          "description": "Optional path passed to `vard run --audit-log <path>` when supported by the installed Vard CLI (not present in v0.1.0). Ignored in untrusted workspaces."
         },
         "vard.trace.server": {
           "type": "string",
